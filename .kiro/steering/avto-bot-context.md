@@ -18,6 +18,7 @@ Telegram avto-poster bot. Foydalanuvchilar o'z Telegram hisoblari orqali tanlang
 | worker_manager.py | Workerlar boshqaruvi (max 35, graceful shutdown) |
 | health.py | HTTP /health endpoint (port 8080) — monitoring |
 | rate_limiter.py | Anti-spam (login: 3/5daq, command: 30/min) |
+| chat_parser.py | Bir xabardan ko'p Telegram chat havolasini ajratish va normallashtirish |
 | requirements.txt | python-telegram-bot, telethon, aiosqlite, aiohttp |
 
 ## Texnologiyalar
@@ -37,6 +38,9 @@ Telegram avto-poster bot. Foydalanuvchilar o'z Telegram hisoblari orqali tanlang
 7. **Super admin** uchun '🖥 Tizim' tugmasi — RAM, workers, pool monitoring
 8. **Referal tizimi** — foydalanuvchilar boshqalarni taklif qilishi mumkin
 9. **Tarif muddati nazorati** — muddati tugaganlarga ogohlantirish + avto-to'xtatish
+10. **Admin boshqaruvi** — foydalanuvchi qidiruvi/kartasi, vaqtinchalik to'xtatish va qayta faollashtirish, kun bilan yangi muddat (oldingi sanani almashtiradi), shaxsiy va segmentlangan umumiy xabarlar; amallar audit jurnaliga yoziladi
+11. **Ko'p chat qo'shish** — bitta xabardagi bir nechta Telegram manzilini ajratadi, ortiqcha matnni e'tiborsiz qoldiradi, limit/dublikat/xato natijalarini ko'rsatadi
+12. **Guruhlar bo'yicha yuborish jadvali** — har bir guruhning oxirgi urinish vaqti hamda post navbati alohida saqlanadi; interval umumiy aylanishdan keyin emas, har bir guruh bo'yicha hisoblanadi
 
 ## Tariflar
 
@@ -57,7 +61,8 @@ Telegram avto-poster bot. Foydalanuvchilar o'z Telegram hisoblari orqali tanlang
 - MAX_CONCURRENT_WORKERS = 35
 - LOGIN_TIMEOUT_S = 300 (5 daq)
 - SEND_DELAY_S = 5 (chatlar orasidagi kutish)
-- MAX_CHAT_FAILS = 3 (ketma-ket xato → chat avto-o'chiriladi)
+- Posting intervali har bir guruh uchun alohida hisoblanadi; oxirgi urinish va post navbati DBda saqlanadi
+- MAX_CHAT_FAILS = 3 (ketma-ket xato → chat kutishga o'tadi; qo'lda qayta skanerlab tasdiqlash kerak)
 - BOT_USERNAME = @avtoelon_el_uzbot
 - ADMIN_CONTACT_PHONE = +998938670592
 

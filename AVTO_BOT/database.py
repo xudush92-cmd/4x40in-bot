@@ -30,6 +30,7 @@ import asyncio
 import contextlib
 import json
 import os
+import time
 
 DB_PATH = os.path.join("data", "avto_bot.db")
 os.makedirs("data", exist_ok=True)
@@ -116,16 +117,42 @@ async def init_db() -> None:
         await _ensure_column(db, "users", "phone", "TEXT DEFAULT ''")
         await _ensure_column(db, "users", "awaiting_approval", "INTEGER DEFAULT 0")
         await _ensure_column(db, "users", "expiry_warned", "INTEGER DEFAULT 0")
+        await _ensure_column(db, "users", "suspended", "INTEGER DEFAULT 0")
+        await _ensure_column(db, "users", "suspended_until", "TEXT")
+        await _ensure_column(db, "users", "suspend_reason", "TEXT")
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS admin_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                admin_uid INTEGER NOT NULL,
+                target_uid INTEGER,
+                action TEXT NOT NULL,
+                details TEXT DEFAULT '',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
         await db.execute("""
             CREATE TABLE IF NOT EXISTS chats (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 uid INTEGER NOT NULL,
                 chat_id TEXT NOT NULL,
+                title TEXT DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'active',
+                fail_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                last_attempt_at REAL,
+                post_cursor INTEGER NOT NULL DEFAULT 0,
                 added_at TEXT DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(uid, chat_id)
             )
         """)
+        await _ensure_column(db, "chats", "title", "TEXT DEFAULT ''")
+        await _ensure_column(db, "chats", "status", "TEXT NOT NULL DEFAULT 'active'")
+        await _ensure_column(db, "chats", "fail_count", "INTEGER NOT NULL DEFAULT 0")
+        await _ensure_column(db, "chats", "last_error", "TEXT")
+        await _ensure_column(db, "chats", "last_attempt_at", "REAL")
+        await _ensure_column(db, "chats", "post_cursor", "INTEGER NOT NULL DEFAULT 0")
 
         await db.execute("""
             CREATE TABLE IF NOT EXISTS posts (
@@ -146,9 +173,46 @@ async def init_db() -> None:
             )
         """)
 
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS daily_message_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                enabled INTEGER NOT NULL DEFAULT 0,
+                send_time TEXT NOT NULL DEFAULT '10:00',
+                active_text TEXT NOT NULL,
+                expired_text TEXT NOT NULL
+            )
+        """)
+        await db.execute(
+            "INSERT OR IGNORE INTO daily_message_config "
+            "(id, enabled, send_time, active_text, expired_text) VALUES (1, 0, '10:00', ?, ?)",
+            (
+                "👥 Do'stlaringizni referal havolangiz orqali taklif qiling!\n\n"
+                "🎁 Admin faol referal uchun qo'shimcha tarif kunlari bilan rag'batlantirishi mumkin.\n\n"
+                "🔗 Shaxsiy havolangiz: {referral_link}",
+                "⏰ Tarifingiz muddati tugadi.\n\n"
+                "Botni qayta faollashtirish uchun admin bilan bog'laning: {admin_phone}",
+            ),
+        )
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS daily_message_deliveries (
+                uid INTEGER NOT NULL,
+                segment TEXT NOT NULL CHECK (segment IN ('active', 'expired')),
+                delivery_date TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'attempted',
+                detail TEXT DEFAULT '',
+                attempted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (uid, delivery_date)
+            )
+        """)
+
         # Indekslar — tezroq query
         await db.execute("CREATE INDEX IF NOT EXISTS idx_chats_uid ON chats(uid)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_chats_uid_status ON chats(uid, status)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_posts_uid ON posts(uid)")
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_admin_audit_target_created "
+            "ON admin_audit(target_uid, created_at DESC)"
+        )
 
         await db.commit()
 
@@ -166,6 +230,7 @@ _USER_DEFAULTS = {
     "interval_min": 5,
     "tariff": 1,
     "running": 0,
+    "suspended": 0,
 }
 
 
@@ -251,7 +316,11 @@ async def del_pending(uid: int) -> None:
 async def get_admins() -> list[int]:
     db = await _get_conn()
     async with _op_lock:
-        async with db.execute("SELECT uid FROM users WHERE is_admin=1") as cur:
+        async with db.execute(
+            "SELECT uid FROM users WHERE is_admin=1 "
+            "ORDER BY CASE WHEN trim(COALESCE(name, '')) = '' THEN 1 ELSE 0 END, "
+            "lower(trim(COALESCE(name, ''))), uid"
+        ) as cur:
             rows = await cur.fetchall()
             return [r[0] for r in rows]
 
@@ -300,6 +369,367 @@ async def set_awaiting_approval(uid: int, value: bool) -> None:
     await upsert_user(uid, awaiting_approval=1 if value else 0)
 
 
+async def search_users(
+    query: str = "", limit: int = 8, offset: int = 0, exclude_uid: int | None = None
+) -> list[dict]:
+    """ID, ism, username yoki telefon bo'yicha izlaydi; natijani ism bo'yicha saralaydi."""
+    db = await _get_conn()
+    query = (query or "").strip()
+    params: list = []
+    conditions: list[str] = []
+    if query and query != "*":
+        needle = query.lstrip("@").lower()
+        pattern = f"%{needle}%"
+        clauses = [
+            "lower(COALESCE(name, '')) LIKE ?",
+            "lower(COALESCE(username, '')) LIKE ?",
+            "COALESCE(phone, '') LIKE ?",
+        ]
+        query_params = [pattern, pattern, pattern]
+        if query.isdigit():
+            clauses.insert(0, "uid = ?")
+            query_params.insert(0, int(query))
+        conditions.append("(" + " OR ".join(clauses) + ")")
+        params.extend(query_params)
+    if exclude_uid is not None:
+        conditions.append("uid != ?")
+        params.append(int(exclude_uid))
+    where = " WHERE " + " AND ".join(conditions) if conditions else ""
+
+    limit = max(1, min(int(limit), 50))
+    offset = max(0, int(offset))
+    async with _op_lock:
+        async with db.execute(
+            "SELECT * FROM users" + where +
+            " ORDER BY CASE WHEN trim(COALESCE(name, '')) = '' THEN 1 ELSE 0 END, "
+            "lower(trim(COALESCE(name, ''))), uid LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        ) as cur:
+            return [dict(row) for row in await cur.fetchall()]
+
+
+async def count_search_users(query: str = "", exclude_uid: int | None = None) -> int:
+    """Foydalanuvchilar qidiruvi uchun umumiy natijalar soni."""
+    db = await _get_conn()
+    query = (query or "").strip()
+    params: list = []
+    conditions: list[str] = []
+    if query and query != "*":
+        needle = query.lstrip("@").lower()
+        pattern = f"%{needle}%"
+        clauses = [
+            "lower(COALESCE(name, '')) LIKE ?",
+            "lower(COALESCE(username, '')) LIKE ?",
+            "COALESCE(phone, '') LIKE ?",
+        ]
+        query_params = [pattern, pattern, pattern]
+        if query.isdigit():
+            clauses.insert(0, "uid = ?")
+            query_params.insert(0, int(query))
+        conditions.append("(" + " OR ".join(clauses) + ")")
+        params.extend(query_params)
+    if exclude_uid is not None:
+        conditions.append("uid != ?")
+        params.append(int(exclude_uid))
+    where = " WHERE " + " AND ".join(conditions) if conditions else ""
+    async with _op_lock:
+        async with db.execute("SELECT COUNT(*) FROM users" + where, params) as cur:
+            row = await cur.fetchone()
+            return int(row[0]) if row else 0
+
+
+_TARIFF_SEGMENT_WHERE = {
+    "active": (
+        "is_admin=1 AND tariff_expires_at IS NOT NULL "
+        "AND datetime(tariff_expires_at) >= datetime('now')"
+    ),
+    "expired": (
+        "is_admin=1 AND tariff_expires_at IS NOT NULL "
+        "AND datetime(tariff_expires_at) < datetime('now')"
+    ),
+}
+
+
+async def get_users_by_tariff_segment(
+    segment: str,
+    limit: int = 8,
+    offset: int = 0,
+    exclude_uid: int | None = None,
+) -> list[dict]:
+    """Tarifi amalda yoki muddati tugagan tasdiqlangan foydalanuvchilarni oladi."""
+    if segment not in _TARIFF_SEGMENT_WHERE:
+        raise ValueError("Noma'lum tarif segmenti")
+    db = await _get_conn()
+    limit = max(1, min(int(limit), 50))
+    offset = max(0, int(offset))
+    where = _TARIFF_SEGMENT_WHERE[segment]
+    params: list = []
+    if exclude_uid is not None:
+        where += " AND uid != ?"
+        params.append(int(exclude_uid))
+    async with _op_lock:
+        async with db.execute(
+            "SELECT * FROM users WHERE " + where +
+            " ORDER BY CASE WHEN trim(COALESCE(name, '')) = '' THEN 1 ELSE 0 END, "
+            "lower(trim(COALESCE(name, ''))), uid LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        ) as cur:
+            return [dict(row) for row in await cur.fetchall()]
+
+
+async def count_users_by_tariff_segment(
+    segment: str, exclude_uid: int | None = None
+) -> int:
+    """Tarif segmentidagi foydalanuvchilar soni."""
+    if segment not in _TARIFF_SEGMENT_WHERE:
+        raise ValueError("Noma'lum tarif segmenti")
+    db = await _get_conn()
+    where = _TARIFF_SEGMENT_WHERE[segment]
+    params: list = []
+    if exclude_uid is not None:
+        where += " AND uid != ?"
+        params.append(int(exclude_uid))
+    async with _op_lock:
+        async with db.execute(
+            "SELECT COUNT(*) FROM users WHERE " + where, params
+        ) as cur:
+            row = await cur.fetchone()
+            return int(row[0]) if row else 0
+
+
+async def set_user_suspended(
+    uid: int, suspended_until: str | None = None, reason: str = ""
+) -> None:
+    """Foydalanuvchini vaqtincha yoki qo'lda qayta yoqilguncha to'xtatadi."""
+    await upsert_user(
+        uid,
+        suspended=1,
+        suspended_until=suspended_until,
+        suspend_reason=reason[:300],
+        running=0,
+    )
+
+
+async def resume_user(uid: int) -> None:
+    """To'xtatishni bekor qiladi. Posting ataylab avtomatik boshlanmaydi."""
+    await upsert_user(
+        uid, suspended=0, suspended_until=None, suspend_reason=None, running=0
+    )
+
+
+async def is_suspended(uid: int) -> bool:
+    """Faol to'xtatishni tekshiradi; muddati o'tgan yozuvni janitor tozalaydi."""
+    db = await _get_conn()
+    async with _op_lock:
+        async with db.execute(
+            "SELECT suspended, suspended_until FROM users WHERE uid=?", (uid,)
+        ) as cur:
+            row = await cur.fetchone()
+        if not row or not row["suspended"]:
+            return False
+        until = row["suspended_until"]
+        if until:
+            async with db.execute(
+                "SELECT datetime(?) <= datetime('now')", (until,)
+            ) as cur:
+                expired = bool((await cur.fetchone())[0])
+            # The expiry loop clears the persisted flag and notifies the user.
+            # Until then, treat an elapsed suspension as inactive without
+            # losing the opportunity to send that one-time notification.
+            if expired:
+                return False
+        return True
+
+
+async def release_expired_suspensions() -> list[int]:
+    """Muddati tugagan to'xtatishlarni ochib, UID ro'yxatini qaytaradi."""
+    db = await _get_conn()
+    async with _op_lock:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            async with db.execute(
+                "SELECT uid FROM users WHERE suspended=1 AND suspended_until IS NOT NULL "
+                "AND datetime(suspended_until) <= datetime('now')"
+            ) as cur:
+                uids = [int(row[0]) for row in await cur.fetchall()]
+            if uids:
+                await db.executemany(
+                    "UPDATE users SET suspended=0, suspended_until=NULL, "
+                    "suspend_reason=NULL WHERE uid=?",
+                    [(uid,) for uid in uids],
+                )
+            await db.commit()
+            return uids
+        except Exception:
+            await db.rollback()
+            raise
+
+
+async def get_broadcast_targets(segment: str, exclude_uid: int) -> list[int]:
+    """Xabar yuborish auditoriyasi. Segment nomlari faqat ichki allowlist'dan."""
+    clauses = {
+        "all": "uid != ?",
+        "active": (
+            "uid != ? AND is_admin=1 "
+            "AND (COALESCE(suspended, 0)=0 OR "
+            "(suspended=1 AND suspended_until IS NOT NULL "
+            "AND datetime(suspended_until) <= datetime('now'))) "
+            "AND (tariff_expires_at IS NULL OR datetime(tariff_expires_at) >= datetime('now'))"
+        ),
+        "expired": (
+            "uid != ? AND is_admin=1 AND tariff_expires_at IS NOT NULL "
+            "AND datetime(tariff_expires_at) < datetime('now')"
+        ),
+        "suspended": (
+            "uid != ? AND COALESCE(suspended, 0)=1 "
+            "AND (suspended_until IS NULL OR datetime(suspended_until) > datetime('now'))"
+        ),
+        "pending": (
+            "uid != ? AND is_admin=0 AND "
+            "(COALESCE(awaiting_approval, 0)=1 OR pending_session IS NOT NULL)"
+        ),
+    }
+    if segment not in clauses:
+        raise ValueError("Noma'lum broadcast segmenti")
+    db = await _get_conn()
+    async with _op_lock:
+        async with db.execute(
+            "SELECT uid FROM users WHERE " + clauses[segment] + " ORDER BY uid",
+            (exclude_uid,),
+        ) as cur:
+            return [int(row[0]) for row in await cur.fetchall()]
+
+
+_DAILY_MESSAGE_TEXT_COLUMNS = {
+    "active": "active_text",
+    "expired": "expired_text",
+}
+
+
+async def get_daily_message_config() -> dict:
+    db = await _get_conn()
+    async with _op_lock:
+        async with db.execute(
+            "SELECT enabled, send_time, active_text, expired_text "
+            "FROM daily_message_config WHERE id=1"
+        ) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else {}
+
+
+async def set_daily_messages_enabled(enabled: bool) -> None:
+    db = await _get_conn()
+    async with _op_lock:
+        await db.execute(
+            "UPDATE daily_message_config SET enabled=? WHERE id=1",
+            (int(bool(enabled)),),
+        )
+        await db.commit()
+
+
+async def set_daily_message_text(segment: str, text: str) -> None:
+    column = _DAILY_MESSAGE_TEXT_COLUMNS.get(segment)
+    if column is None:
+        raise ValueError("Noma'lum kunlik xabar turi")
+    db = await _get_conn()
+    async with _op_lock:
+        await db.execute(
+            f"UPDATE daily_message_config SET {column}=? WHERE id=1", (text,)
+        )
+        await db.commit()
+
+
+async def get_daily_message_targets(
+    segment: str, exclude_uid: int, delivery_date: str | None = None
+) -> list[int]:
+    """Kunlik xabar auditoriyasi: faqat muddati bor faol yoki muddati o'tgan tariflar."""
+    clauses = {
+        "active": (
+            "uid != ? AND is_admin=1 AND tariff_expires_at IS NOT NULL "
+            "AND datetime(tariff_expires_at) >= datetime('now') "
+            "AND (COALESCE(suspended, 0)=0 OR "
+            "(suspended=1 AND suspended_until IS NOT NULL "
+            "AND datetime(suspended_until) <= datetime('now')))"
+        ),
+        "expired": (
+            "uid != ? AND is_admin=1 AND tariff_expires_at IS NOT NULL "
+            "AND datetime(tariff_expires_at) < datetime('now')"
+        ),
+    }
+    if segment not in clauses:
+        raise ValueError("Noma'lum kunlik xabar auditoriyasi")
+    db = await _get_conn()
+    where = clauses[segment]
+    params: tuple = (exclude_uid,)
+    if delivery_date is not None:
+        where += (
+            " AND NOT EXISTS (SELECT 1 FROM daily_message_deliveries d "
+            "WHERE d.uid=users.uid AND d.delivery_date=?)"
+        )
+        params += (delivery_date,)
+    async with _op_lock:
+        async with db.execute(
+            "SELECT uid FROM users WHERE " + where + " ORDER BY uid", params
+        ) as cur:
+            return [int(row[0]) for row in await cur.fetchall()]
+
+
+async def claim_daily_message_delivery(uid: int, segment: str, delivery_date: str) -> bool:
+    """Bir userga shu segmentdan shu kuni yuborish urinishini bir marta oladi."""
+    if segment not in _DAILY_MESSAGE_TEXT_COLUMNS:
+        raise ValueError("Noma'lum kunlik xabar turi")
+    db = await _get_conn()
+    async with _op_lock:
+        cur = await db.execute(
+            "INSERT OR IGNORE INTO daily_message_deliveries "
+            "(uid, segment, delivery_date, status) VALUES (?, ?, ?, 'attempted')",
+            (uid, segment, delivery_date),
+        )
+        await db.commit()
+        return cur.rowcount == 1
+
+
+async def finish_daily_message_delivery(
+    uid: int, segment: str, delivery_date: str, status: str, detail: str = ""
+) -> None:
+    if status not in {"sent", "failed"}:
+        raise ValueError("Kunlik xabar holati noto'g'ri")
+    db = await _get_conn()
+    async with _op_lock:
+        await db.execute(
+            "UPDATE daily_message_deliveries SET status=?, detail=? "
+            "WHERE uid=? AND segment=? AND delivery_date=?",
+            (status, detail[:500], uid, segment, delivery_date),
+        )
+        await db.commit()
+
+
+async def record_admin_action(
+    admin_uid: int, target_uid: int | None, action: str, details: str = ""
+) -> None:
+    """Admin amallarini audit jadvaliga yozadi (xabar mazmunini yozmaydi)."""
+    db = await _get_conn()
+    async with _op_lock:
+        await db.execute(
+            "INSERT INTO admin_audit (admin_uid, target_uid, action, details) "
+            "VALUES (?, ?, ?, ?)",
+            (admin_uid, target_uid, action[:80], details[:1000]),
+        )
+        await db.commit()
+
+
+async def get_admin_actions(target_uid: int, limit: int = 5) -> list[dict]:
+    db = await _get_conn()
+    limit = max(1, min(int(limit), 20))
+    async with _op_lock:
+        async with db.execute(
+            "SELECT admin_uid, action, details, created_at FROM admin_audit "
+            "WHERE target_uid=? ORDER BY id DESC LIMIT ?",
+            (target_uid, limit),
+        ) as cur:
+            return [dict(row) for row in await cur.fetchall()]
+
+
 # ─────────────────────────────────────────────────────────────────────────
 # Interval
 # ─────────────────────────────────────────────────────────────────────────
@@ -337,6 +767,16 @@ async def set_tariff_expires(uid: int, expires_at: str | None) -> None:
     davrda foydalanuvchi yana bir marta ogohlantiriladi.
     """
     await upsert_user(uid, tariff_expires_at=expires_at, expiry_warned=0)
+
+
+async def set_tariff_and_expiry(uid: int, tariff: int, expires_at: str) -> None:
+    """Tarif va tugash sanasini bitta atomic user update'da almashtiradi."""
+    await upsert_user(
+        uid,
+        tariff=int(tariff),
+        tariff_expires_at=expires_at,
+        expiry_warned=0,
+    )
 
 
 async def get_expiring_users(days: int) -> list[int]:
@@ -502,6 +942,53 @@ async def get_chats(uid: int) -> list[str]:
             return [r[0] for r in rows]
 
 
+async def get_active_chats(uid: int) -> list[str]:
+    """Yuborish huquqi tasdiqlangan va faol holatdagi chatlar."""
+    db = await _get_conn()
+    async with _op_lock:
+        async with db.execute(
+            "SELECT chat_id FROM chats WHERE uid=? AND status='active' ORDER BY id",
+            (uid,),
+        ) as cur:
+            return [row[0] for row in await cur.fetchall()]
+
+
+async def get_active_chat_schedules(uid: int) -> list[dict]:
+    """Faol chatlar va ularning alohida yuborish jadvalini qaytaradi."""
+    db = await _get_conn()
+    async with _op_lock:
+        async with db.execute(
+            "SELECT chat_id, last_attempt_at, post_cursor "
+            "FROM chats WHERE uid=? AND status='active' "
+            "ORDER BY COALESCE(last_attempt_at, 0), id",
+            (uid,),
+        ) as cur:
+            rows = await cur.fetchall()
+    return [
+        {
+            "chat_id": row["chat_id"],
+            "last_attempt_at": (
+                float(row["last_attempt_at"])
+                if row["last_attempt_at"] is not None else None
+            ),
+            "post_cursor": int(row["post_cursor"] or 0),
+        }
+        for row in rows
+    ]
+
+
+async def get_chat_records(uid: int) -> list[dict]:
+    """Foydalanuvchining chatlari, nomi va navbat holati bilan."""
+    db = await _get_conn()
+    async with _op_lock:
+        async with db.execute(
+            "SELECT chat_id, title, status, fail_count, last_error, "
+            "last_attempt_at, post_cursor FROM chats WHERE uid=? ORDER BY id",
+            (uid,),
+        ) as cur:
+            return [dict(row) for row in await cur.fetchall()]
+
+
 async def count_chats(uid: int) -> int:
     db = await _get_conn()
     async with _op_lock:
@@ -512,15 +999,34 @@ async def count_chats(uid: int) -> int:
             return int(row[0]) if row else 0
 
 
-async def add_chat(uid: int, chat_id: str, max_chats: int | None = None) -> tuple[bool, str]:
+async def count_waiting_chats(uid: int) -> int:
+    db = await _get_conn()
+    async with _op_lock:
+        async with db.execute(
+            "SELECT COUNT(*) FROM chats WHERE uid=? AND status='waiting'", (uid,)
+        ) as cur:
+            row = await cur.fetchone()
+            return int(row[0]) if row else 0
+
+
+async def add_chat(
+    uid: int,
+    chat_id: str,
+    max_chats: int | None = None,
+    *,
+    status: str = "active",
+    title: str = "",
+) -> tuple[bool, str]:
     """
-    Chat qo'shadi (atomic).
+    Chat qo'shadi (atomic). Kutishdagi chatlar ham tarif limitiga kiradi.
 
     Returns:
         (True, "ok") — qo'shildi
         (False, "duplicate") — allaqachon mavjud
         (False, "limit") — max_chats limitidan oshib ketdi
     """
+    if status not in {"active", "waiting"}:
+        raise ValueError("chat status 'active' yoki 'waiting' bo'lishi kerak")
     db = await _get_conn()
     async with _op_lock:
         # Transaction ichida count + insert — atomic
@@ -538,8 +1044,8 @@ async def add_chat(uid: int, chat_id: str, max_chats: int | None = None) -> tupl
 
             try:
                 await db.execute(
-                    "INSERT INTO chats (uid, chat_id) VALUES (?, ?)",
-                    (uid, chat_id),
+                    "INSERT INTO chats (uid, chat_id, title, status) VALUES (?, ?, ?, ?)",
+                    (uid, chat_id, (title or "")[:200], status),
                 )
                 await db.commit()
                 return True, "ok"
@@ -550,6 +1056,112 @@ async def add_chat(uid: int, chat_id: str, max_chats: int | None = None) -> tupl
             with contextlib.suppress(Exception):
                 await db.rollback()
             raise
+
+
+async def update_chat_status(
+    uid: int, chat_id: str, status: str, *, title: str | None = None
+) -> bool:
+    """Chatni active/waiting holatiga o'tkazib, xatolar sonini yangilaydi."""
+    if status not in {"active", "waiting"}:
+        raise ValueError("chat status 'active' yoki 'waiting' bo'lishi kerak")
+    db = await _get_conn()
+    async with _op_lock:
+        if title is None:
+            cur = await db.execute(
+                "UPDATE chats SET status=?, fail_count=0, last_error=NULL, "
+                "last_attempt_at=CASE WHEN ?='active' THEN NULL ELSE last_attempt_at END "
+                "WHERE uid=? AND chat_id=?",
+                (status, status, uid, chat_id),
+            )
+        else:
+            cur = await db.execute(
+                "UPDATE chats SET status=?, title=?, fail_count=0, last_error=NULL, "
+                "last_attempt_at=CASE WHEN ?='active' THEN NULL ELSE last_attempt_at END "
+                "WHERE uid=? AND chat_id=?",
+                (status, (title or "")[:200], status, uid, chat_id),
+            )
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def record_chat_failure(
+    uid: int,
+    chat_id: str,
+    error: str,
+    *,
+    threshold: int = 3,
+    attempted_at: float | None = None,
+) -> tuple[int, bool]:
+    """Xatoni sanaydi va keyingi urinish vaqtini belgilaydi."""
+    db = await _get_conn()
+    error = (error or "Noma'lum xato")[:300]
+    attempted_at = time.time() if attempted_at is None else float(attempted_at)
+    async with _op_lock:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            async with db.execute(
+                "SELECT fail_count, status FROM chats WHERE uid=? AND chat_id=?",
+                (uid, chat_id),
+            ) as cur:
+                row = await cur.fetchone()
+            if not row:
+                await db.rollback()
+                return 0, False
+            count = int(row[0] or 0) + 1
+            moved_to_waiting = row[1] == "active" and count >= max(1, int(threshold))
+            await db.execute(
+                "UPDATE chats SET fail_count=?, last_error=?, status=?, last_attempt_at=? "
+                "WHERE uid=? AND chat_id=?",
+                (
+                    count,
+                    error,
+                    "waiting" if moved_to_waiting else row[1],
+                    attempted_at,
+                    uid,
+                    chat_id,
+                ),
+            )
+            await db.commit()
+            return count, moved_to_waiting
+        except Exception:
+            with contextlib.suppress(Exception):
+                await db.rollback()
+            raise
+
+
+async def record_chat_attempt(
+    uid: int, chat_id: str, *, attempted_at: float | None = None
+) -> None:
+    """FloodWait kabi xatoda guruhni darhol qayta urinishdan saqlaydi."""
+    attempted_at = time.time() if attempted_at is None else float(attempted_at)
+    db = await _get_conn()
+    async with _op_lock:
+        await db.execute(
+            "UPDATE chats SET last_attempt_at=? WHERE uid=? AND chat_id=?",
+            (attempted_at, uid, chat_id),
+        )
+        await db.commit()
+
+
+async def record_chat_success(
+    uid: int,
+    chat_id: str,
+    *,
+    attempted_at: float | None = None,
+    post_cursor: int | None = None,
+) -> None:
+    """Muvaffaqiyat, yuborish vaqti va keyingi post navbatini saqlaydi."""
+    attempted_at = time.time() if attempted_at is None else float(attempted_at)
+    if post_cursor is not None:
+        post_cursor = max(0, int(post_cursor))
+    db = await _get_conn()
+    async with _op_lock:
+        await db.execute(
+            "UPDATE chats SET fail_count=0, last_error=NULL, last_attempt_at=?, "
+            "post_cursor=COALESCE(?, post_cursor) WHERE uid=? AND chat_id=?",
+            (attempted_at, post_cursor, uid, chat_id),
+        )
+        await db.commit()
 
 
 async def remove_chat(uid: int, index: int) -> str | None:
