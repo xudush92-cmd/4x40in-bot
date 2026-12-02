@@ -66,6 +66,8 @@ class AdminDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await db.add_chat(401, "-100456", max_chats=1, status="waiting"), (False, "limit"))
 
         self.assertTrue(await db.update_chat_status(401, "-100123", "active", title="Sample Group"))
+        reactivated = await db.get_active_chat_schedules(401)
+        self.assertIsNone(reactivated[0]["last_attempt_at"])
         await db.record_chat_success(401, "-100123")
         record = (await db.get_chat_records(401))[0]
         self.assertEqual(record["status"], "active")

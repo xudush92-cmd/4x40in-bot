@@ -147,7 +147,7 @@ MIN_INTERVAL_MIN = 5
 MAX_INTERVAL_MIN = 1440
 LOGIN_TIMEOUT_S = 300
 SEND_DELAY_S = 5
-INTERVAL_JITTER_S = 30
+SCHEDULER_POLL_S = 5       # yangi guruh/interval o'zgarishini tez sezish uchun
 START_JITTER_MAX_S = 60     # worker birinchi start: 0-60s tasodifiy kechikish (yukni yoyish)
 MAX_CHAT_FAILS = 3          # 3 ketma-ket xatodan so'ng chat navbatga olinadi
 TARIFF_DURATION_DAYS = 30   # default tarif muddati (kun)
@@ -807,28 +807,33 @@ async def _sleep_or_stop(stop: asyncio.Event, seconds: float) -> bool:
         return False
 
 
+def _due_chat_schedules(
+    schedules: list[dict], now: float, interval_seconds: float
+) -> tuple[list[dict], float | None]:
+    """Return due chats and the earliest next-due timestamp, if any."""
+    due: list[dict] = []
+    next_due_at: float | None = None
+    for schedule in schedules:
+        last_attempt = schedule.get("last_attempt_at")
+        if last_attempt is None:
+            due.append(schedule)
+            continue
+        due_at = float(last_attempt) + interval_seconds
+        if due_at <= now:
+            due.append(schedule)
+        elif next_due_at is None or due_at < next_due_at:
+            next_due_at = due_at
+    return due, next_due_at
+
+
 async def posting_loop(uid: int, stop: asyncio.Event) -> None:
-    """Asosiy posting siklini ishlatadi (ClientPool orqali)."""
+    """Har bir guruhga o'zining intervali bo'yicha navbat bilan post yuboradi."""
     log(f"🟢 Worker:{uid} ishga tushdi")
 
-    # ── O'ZGARISH 1: START JITTER ──────────────────────────────────────
-    # Worker birinchi marta ishga tushganda 0-START_JITTER_MAX_S oralig'ida
-    # tasodifiy kutadi. Bu — ko'p worker (restart yoki bir paytda Start)
-    # bir lahzada yuborishni boshlamasligi uchun. Yuk vaqtga yoyiladi,
-    # CPU/tarmoq cho'qqisi (spike) yo'qoladi. Interval BUZILMAYDI — bu faqat
-    # birinchi turdan oldingi bir martalik siljish.
     first_delay = random.randint(0, START_JITTER_MAX_S)
     log(f"⏳ Worker:{uid} start jitter {first_delay}s")
     if await _sleep_or_stop(stop, first_delay):
         return
-
-    # ── O'ZGARISH 4: POST ROTATION ─────────────────────────────────────
-    # random.choice o'rniga navbat (rotation): A→B→C→A. Har post teng
-    # chiqadi, hech biri o'tkazib yuborilmaydi. Indeks worker xotirasida.
-    post_index = 0
-
-    # Ketma-ket xatolar bazada saqlanadi; 3 martadan so'ng chat o'chirilmaydi,
-    # balki qo'lda qayta skanerlashni kutuvchi holatga o'tadi.
 
     try:
         while not stop.is_set():
@@ -836,23 +841,35 @@ async def posting_loop(uid: int, stop: asyncio.Event) -> None:
                 await db.set_running(uid, False)
                 log(f"⏸ Worker:{uid} admin tomonidan to'xtatilgan", "warning")
                 break
+
             sess = await db.get_session(uid)
             if not sess:
                 log(f"❌ Worker:{uid} sessiya yo'q — to'xtaydi", "warning")
                 break
 
-            chats = await db.get_active_chats(uid)
+            schedules = await db.get_active_chat_schedules(uid)
             posts = await db.get_posts(uid)
-            interval = await db.get_interval(uid)
+            interval = max(MIN_INTERVAL_MIN, int(await db.get_interval(uid))) * 60
+            if not schedules or not posts:
+                # Qisqa tekshiruv oralig'i yangi guruh/post va to'xtatish holatini tez sezadi.
+                if await _sleep_or_stop(stop, SCHEDULER_POLL_S):
+                    break
+                continue
 
-            if not chats or not posts:
-                await _sleep_or_stop(stop, 30)
+            due_chats, next_due_at = _due_chat_schedules(
+                schedules, time.time(), interval
+            )
+            if not due_chats:
+                wait_s = SCHEDULER_POLL_S
+                if next_due_at is not None:
+                    wait_s = min(wait_s, max(0.1, next_due_at - time.time()))
+                if await _sleep_or_stop(stop, wait_s):
+                    break
                 continue
 
             try:
                 client = await client_pool.acquire(uid, sess)
             except SessionInvalidError:
-                # Sessiya HAQIQATAN bekor qilingan — o'chirib, login'ga yo'naltiramiz
                 log(f"🚫 Worker:{uid} — sessiya bekor qilingan", "warning")
                 await db.del_session(uid)
                 await db.set_running(uid, False)
@@ -865,38 +882,41 @@ async def posting_loop(uid: int, stop: asyncio.Event) -> None:
                     )
                 break
             except PoolBusyError:
-                # Vaqtinchalik (pool to'la / tarmoq) — sessiyaga TEGMAYMIZ,
-                # 30s kutib qayta urinadi.
                 log(f"⏳ Worker:{uid} — tizim band/tarmoq, 30s kutadi", "warning")
                 if await _sleep_or_stop(stop, 30):
                     break
                 continue
 
             try:
-                # O'ZGARISH 4: navbatdagi postni olamiz (rotation, random emas)
-                post_index %= len(posts)
-                post = posts[post_index]
-                post_index += 1
-
                 ok, fail = 0, 0
                 waiting_chats: list[tuple[str, int, str]] = []
-                for chat in chats:
+                for schedule in due_chats:
                     if stop.is_set():
                         break
                     if await db.is_suspended(uid):
                         await db.set_running(uid, False)
                         stop.set()
                         break
+
+                    chat = schedule["chat_id"]
+                    post_cursor = int(schedule.get("post_cursor", 0)) % len(posts)
+                    post = posts[post_cursor]
                     try:
                         await asyncio.wait_for(
                             _send_post(client, chat, post), timeout=20
                         )
                         ok += 1
-                        await db.record_chat_success(uid, chat)
-                        log(f"✅ {uid} → {chat}")
+                        await db.record_chat_success(
+                            uid,
+                            chat,
+                            attempted_at=time.time(),
+                            post_cursor=(post_cursor + 1) % len(posts),
+                        )
+                        log(f"✅ {uid} → {chat} (post {post.get('id')})")
                     except FloodWaitError as e:
-                        # FloodWait — umumiy Telegram tezlik limiti; chatning
-                        # ruxsati yo'qligini bildirmaydi va xato sanagichga kirmaydi.
+                        # FloodWait guruhning ruxsati emas; urinish vaqtini saqlab,
+                        # server aytgan muddatdan oldin qayta urinmaymiz.
+                        await db.record_chat_attempt(uid, chat, attempted_at=time.time())
                         wait_s = int(getattr(e, "seconds", 30)) + 5
                         log(f"⏳ {uid} → {chat} FloodWait {wait_s}s", "warning")
                         if await _sleep_or_stop(stop, wait_s):
@@ -911,7 +931,11 @@ async def posting_loop(uid: int, stop: asyncio.Event) -> None:
                     ) as e:
                         fail += 1
                         count, moved = await db.record_chat_failure(
-                            uid, chat, f"{type(e).__name__}: {e}", threshold=MAX_CHAT_FAILS
+                            uid,
+                            chat,
+                            f"{type(e).__name__}: {e}",
+                            threshold=MAX_CHAT_FAILS,
+                            attempted_at=time.time(),
                         )
                         log(
                             f"❌ {uid} → {chat}: {type(e).__name__} "
@@ -923,7 +947,11 @@ async def posting_loop(uid: int, stop: asyncio.Event) -> None:
                     except asyncio.TimeoutError:
                         fail += 1
                         count, moved = await db.record_chat_failure(
-                            uid, chat, "Yuborish vaqti tugadi", threshold=MAX_CHAT_FAILS
+                            uid,
+                            chat,
+                            "Yuborish vaqti tugadi",
+                            threshold=MAX_CHAT_FAILS,
+                            attempted_at=time.time(),
                         )
                         log(
                             f"⏱ {uid} → {chat} timeout "
@@ -946,7 +974,11 @@ async def posting_loop(uid: int, stop: asyncio.Event) -> None:
                     except Exception as e:
                         fail += 1
                         count, moved = await db.record_chat_failure(
-                            uid, chat, f"{type(e).__name__}: {e}", threshold=MAX_CHAT_FAILS
+                            uid,
+                            chat,
+                            f"{type(e).__name__}: {e}",
+                            threshold=MAX_CHAT_FAILS,
+                            attempted_at=time.time(),
                         )
                         log(
                             f"❌ {uid} → {chat}: {type(e).__name__}: {e} "
@@ -955,11 +987,10 @@ async def posting_loop(uid: int, stop: asyncio.Event) -> None:
                         )
                         if moved:
                             waiting_chats.append((chat, count, type(e).__name__))
+
                     if not stop.is_set():
                         await _sleep_or_stop(stop, SEND_DELAY_S)
 
-                # Uch ketma-ket xatoda chat saqlanadi, lekin worker yuborishni
-                # to'xtatib, faqat foydalanuvchining qo'lda skanerlashini kutadi.
                 for waiting_chat, count, reason in waiting_chats:
                     log(f"⏳ {uid} chat kutish holatiga o'tdi: {waiting_chat}")
                     with contextlib.suppress(Exception):
@@ -972,15 +1003,9 @@ async def posting_loop(uid: int, stop: asyncio.Event) -> None:
                             f"Oxirgi xato: {reason} ({count} ta urinish).",
                         )
 
-                log(f"📊 {uid} ✅{ok} ❌{fail} / {len(chats)}")
+                log(f"📊 {uid} ✅{ok} ❌{fail} / {len(due_chats)} navbatdagi guruh")
             finally:
                 await client_pool.release(uid)
-
-            delay = interval * 60 + random.randint(-INTERVAL_JITTER_S, INTERVAL_JITTER_S)
-            delay = max(MIN_INTERVAL_MIN * 60, delay)
-            log(f"⏳ {uid} keyingi tur {delay}s ({interval} daq)")
-            if await _sleep_or_stop(stop, delay):
-                break
 
     except asyncio.CancelledError:
         pass
@@ -1057,7 +1082,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"📊 Holat: {status}\n"
             f"💬 Guruhlar: {chats_n}/{max_chats} (faol {active_chats_n}, kutishda {waiting_chats_n})\n"
             f"📝 Postlar: {posts_n}/{max_posts}\n"
-            f"⏱ Interval: {interval} daqiqa",
+            f"⏱ Har bir guruh uchun interval: {interval} daqiqa",
             reply_markup=await menu_for(uid),
         )
         return
@@ -1088,7 +1113,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• 🔵 2-Biznes → 10 chat / 25 post\n"
         "• 🟡 3-Pro → 20 chat / 50 post\n"
         "• 🔴 4-Premium → 50 chat / 100 post\n"
-        f"• Interval: {MIN_INTERVAL_MIN}–{MAX_INTERVAL_MIN} daqiqa\n"
+        f"• Har bir guruh uchun interval: {MIN_INTERVAL_MIN}–{MAX_INTERVAL_MIN} daqiqa\n"
         "• Bold, italic, link va barcha formatlash saqlanadi\n"
         "• 24/7 ishlaydi, restart-dan keyin avtomatik tiklanadi\n\n"
         "━━━━━━━━━━━━━━━━━━━\n"
@@ -1510,7 +1535,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             f"✅ Posting boshlandi!\n"
             f"💬 {len(chats)} ta chat\n"
             f"📝 {len(posts)} ta post\n"
-            f"⏱ Har {interval} daqiqada"
+            f"⏱ Har bir guruhga taxminan {interval} daqiqada"
         )
         with contextlib.suppress(Exception):
             await application.bot.send_message(
@@ -2907,7 +2932,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             "▶️ Postingni boshlaymizmi?\n\n"
             f"💬 {len(chats)} ta chatga\n"
             f"📝 {len(posts)} ta postdan navbatma-navbat\n"
-            f"⏱ Har {interval} daqiqada yuboriladi.",
+            f"⏱ Har bir guruhga taxminan {interval} daqiqada yuboriladi.",
             reply_markup=kb,
         )
         return
@@ -2951,7 +2976,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             f"{exp_line}\n"
             f"Guruhlar: {len(chats)}/{max_chats} (faol {len(active_chats)}, kutishda {waiting_chats})\n"
             f"Postlar: {len(posts)}/{max_posts}\n"
-            f"Interval: {interval} daqiqa",
+            f"Interval: {interval} daqiqa/guruh",
             reply_markup=await menu_for(uid),
         )
         return
@@ -3061,8 +3086,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         user_states[uid] = {"step": "set_interval", "ts": time.time()}
         await msg.reply_text(
             f"⏱ INTERVAL\n\n"
-            f"Hozir: {interval} daqiqa\n"
-            f"Yangi qiymatni kiriting ({MIN_INTERVAL_MIN}–{MAX_INTERVAL_MIN} daq):"
+            f"Hozir: {interval} daqiqa/guruh\n"
+            f"Yangi qiymatni kiriting ({MIN_INTERVAL_MIN}–{MAX_INTERVAL_MIN} daq, har bir guruh uchun):"
         )
         return
 
@@ -3927,7 +3952,7 @@ async def _handle_set_interval(update: Update, text: str) -> None:
     await db.set_interval(uid, m)
     log(f"⏱ Interval: {uid} → {m}")
     await update.message.reply_text(
-        f"✅ Interval: {m} daqiqa", reply_markup=await menu_for(uid)
+        f"✅ Har bir guruh uchun interval: {m} daqiqa", reply_markup=await menu_for(uid)
     )
 
 

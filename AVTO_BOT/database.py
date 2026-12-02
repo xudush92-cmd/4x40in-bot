@@ -30,6 +30,7 @@ import asyncio
 import contextlib
 import json
 import os
+import time
 
 DB_PATH = os.path.join("data", "avto_bot.db")
 os.makedirs("data", exist_ok=True)
@@ -140,6 +141,8 @@ async def init_db() -> None:
                 status TEXT NOT NULL DEFAULT 'active',
                 fail_count INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT,
+                last_attempt_at REAL,
+                post_cursor INTEGER NOT NULL DEFAULT 0,
                 added_at TEXT DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(uid, chat_id)
             )
@@ -148,6 +151,8 @@ async def init_db() -> None:
         await _ensure_column(db, "chats", "status", "TEXT NOT NULL DEFAULT 'active'")
         await _ensure_column(db, "chats", "fail_count", "INTEGER NOT NULL DEFAULT 0")
         await _ensure_column(db, "chats", "last_error", "TEXT")
+        await _ensure_column(db, "chats", "last_attempt_at", "REAL")
+        await _ensure_column(db, "chats", "post_cursor", "INTEGER NOT NULL DEFAULT 0")
 
         await db.execute("""
             CREATE TABLE IF NOT EXISTS posts (
@@ -948,13 +953,37 @@ async def get_active_chats(uid: int) -> list[str]:
             return [row[0] for row in await cur.fetchall()]
 
 
+async def get_active_chat_schedules(uid: int) -> list[dict]:
+    """Faol chatlar va ularning alohida yuborish jadvalini qaytaradi."""
+    db = await _get_conn()
+    async with _op_lock:
+        async with db.execute(
+            "SELECT chat_id, last_attempt_at, post_cursor "
+            "FROM chats WHERE uid=? AND status='active' "
+            "ORDER BY COALESCE(last_attempt_at, 0), id",
+            (uid,),
+        ) as cur:
+            rows = await cur.fetchall()
+    return [
+        {
+            "chat_id": row["chat_id"],
+            "last_attempt_at": (
+                float(row["last_attempt_at"])
+                if row["last_attempt_at"] is not None else None
+            ),
+            "post_cursor": int(row["post_cursor"] or 0),
+        }
+        for row in rows
+    ]
+
+
 async def get_chat_records(uid: int) -> list[dict]:
     """Foydalanuvchining chatlari, nomi va navbat holati bilan."""
     db = await _get_conn()
     async with _op_lock:
         async with db.execute(
-            "SELECT chat_id, title, status, fail_count, last_error "
-            "FROM chats WHERE uid=? ORDER BY id",
+            "SELECT chat_id, title, status, fail_count, last_error, "
+            "last_attempt_at, post_cursor FROM chats WHERE uid=? ORDER BY id",
             (uid,),
         ) as cur:
             return [dict(row) for row in await cur.fetchall()]
@@ -1039,26 +1068,34 @@ async def update_chat_status(
     async with _op_lock:
         if title is None:
             cur = await db.execute(
-                "UPDATE chats SET status=?, fail_count=0, last_error=NULL "
+                "UPDATE chats SET status=?, fail_count=0, last_error=NULL, "
+                "last_attempt_at=CASE WHEN ?='active' THEN NULL ELSE last_attempt_at END "
                 "WHERE uid=? AND chat_id=?",
-                (status, uid, chat_id),
+                (status, status, uid, chat_id),
             )
         else:
             cur = await db.execute(
-                "UPDATE chats SET status=?, title=?, fail_count=0, last_error=NULL "
+                "UPDATE chats SET status=?, title=?, fail_count=0, last_error=NULL, "
+                "last_attempt_at=CASE WHEN ?='active' THEN NULL ELSE last_attempt_at END "
                 "WHERE uid=? AND chat_id=?",
-                (status, (title or "")[:200], uid, chat_id),
+                (status, (title or "")[:200], status, uid, chat_id),
             )
         await db.commit()
         return cur.rowcount > 0
 
 
 async def record_chat_failure(
-    uid: int, chat_id: str, error: str, *, threshold: int = 3
+    uid: int,
+    chat_id: str,
+    error: str,
+    *,
+    threshold: int = 3,
+    attempted_at: float | None = None,
 ) -> tuple[int, bool]:
-    """Ketma-ket yuborish xatolarini sanaydi; chegaraga yetganda chatni kutishga oladi."""
+    """Xatoni sanaydi va keyingi urinish vaqtini belgilaydi."""
     db = await _get_conn()
     error = (error or "Noma'lum xato")[:300]
+    attempted_at = time.time() if attempted_at is None else float(attempted_at)
     async with _op_lock:
         await db.execute("BEGIN IMMEDIATE")
         try:
@@ -1073,12 +1110,13 @@ async def record_chat_failure(
             count = int(row[0] or 0) + 1
             moved_to_waiting = row[1] == "active" and count >= max(1, int(threshold))
             await db.execute(
-                "UPDATE chats SET fail_count=?, last_error=?, status=? "
+                "UPDATE chats SET fail_count=?, last_error=?, status=?, last_attempt_at=? "
                 "WHERE uid=? AND chat_id=?",
                 (
                     count,
                     error,
                     "waiting" if moved_to_waiting else row[1],
+                    attempted_at,
                     uid,
                     chat_id,
                 ),
@@ -1091,14 +1129,37 @@ async def record_chat_failure(
             raise
 
 
-async def record_chat_success(uid: int, chat_id: str) -> None:
-    """Muvaffaqiyatli yuborish ketma-ket xato sanog'ini nolga tushiradi."""
+async def record_chat_attempt(
+    uid: int, chat_id: str, *, attempted_at: float | None = None
+) -> None:
+    """FloodWait kabi xatoda guruhni darhol qayta urinishdan saqlaydi."""
+    attempted_at = time.time() if attempted_at is None else float(attempted_at)
     db = await _get_conn()
     async with _op_lock:
         await db.execute(
-            "UPDATE chats SET fail_count=0, last_error=NULL "
-            "WHERE uid=? AND chat_id=?",
-            (uid, chat_id),
+            "UPDATE chats SET last_attempt_at=? WHERE uid=? AND chat_id=?",
+            (attempted_at, uid, chat_id),
+        )
+        await db.commit()
+
+
+async def record_chat_success(
+    uid: int,
+    chat_id: str,
+    *,
+    attempted_at: float | None = None,
+    post_cursor: int | None = None,
+) -> None:
+    """Muvaffaqiyat, yuborish vaqti va keyingi post navbatini saqlaydi."""
+    attempted_at = time.time() if attempted_at is None else float(attempted_at)
+    if post_cursor is not None:
+        post_cursor = max(0, int(post_cursor))
+    db = await _get_conn()
+    async with _op_lock:
+        await db.execute(
+            "UPDATE chats SET fail_count=0, last_error=NULL, last_attempt_at=?, "
+            "post_cursor=COALESCE(?, post_cursor) WHERE uid=? AND chat_id=?",
+            (attempted_at, post_cursor, uid, chat_id),
         )
         await db.commit()
 
