@@ -257,7 +257,7 @@ def _text_user_id_matches(raw_text: str):
 
 
 def find_phone_text(raw_text: str, sender=None) -> str:
-    """Telefonni xabar matnidan topadi; sender faqat oddiy alertlar uchun."""
+    """Telefonni matndan yoki egaga ko'rinadigan sender profilidan topadi."""
     text = raw_text or ""
     id_spans = [match.span(1) for match in _text_user_id_matches(text)]
     for match in PHONE_REGEX.finditer(text):
@@ -307,8 +307,8 @@ def build_protected_notification_text(
     """Xom matnsiz, faqat ruxsat etilgan ko'rinadigan ma'lumotli ogohlantirish.
 
     Himoya holati noma'lum bo'lsa ``include_details`` False qoladi va
-    maxfiylik uchun umumiy ogohlantirish yuboriladi. Telefon faqat xabar
-    matnida ochiq yozilgan bo'lsa chaqiruvchi tomonidan beriladi.
+    maxfiylik uchun umumiy ogohlantirish yuboriladi. Telefon xabar matnidan yoki faqat egasiga ko'rinadigan profil
+    ma'lumotidan chaqiruvchi tomonidan beriladi.
     """
     esc = html.escape
     include_details = bool(include_details and protected)

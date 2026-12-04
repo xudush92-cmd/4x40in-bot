@@ -134,6 +134,12 @@ Oldindan admin roziligi bilan kichik guruh va qisqa muddat; avvalgi konfiguratsi
 
 Bu loyihalar o‘z README’dagi tezlik da’volarini mustaqil kafolatlamaydi; kod/litsenziya/qaramlik va maxfiylik tekshirilmasdan ko‘chirib ishlatilmaydi. Boshqa foydalanuvchi botining ichki arxitekturasi bu ma’lumotlardan aniqlanmaydi.
 
+## Keyingi tuzatishlar uchun eslatma: mijoz profil havolasi
+
+- [ ] Profilida ochiq username mavjud bo‘lsa ham, bildirishnomada havola chiqmay qolishi holatini tekshirish. Misol: Bekchanov profilida username bor, ammo bot bildirishnomasida ID havolasi rad etilib, profil havolasi mavjud emasligi ko‘rsatilgan. Skrinshotning o‘zi sababni isbotlamaydi.
+- [ ] Username yetishmaganda uni foydalanuvchining o‘z sessiyasi orqali aniqlash variantini ko‘rib chiqish; username yoki telefonni Telegram bermasa, mavjud deb ko‘rsatmaslik. Boshqa akkauntning shaxsiy kontakt ma’lumotlari ulashilmasin; himoyalangan xabar matni ko‘chirilmasin.
+- [ ] Hozirgi ishchi branchdagi profil yangilash tuzatishini ko‘rib chiqish: avtomatik testlar o‘tgan, lekin PR qilinmagan, VPSga o‘rnatilmagan va haqiqiy Telegramda tekshirilmagan. Qo‘shimcha so‘rovning kechikish va FloodWait ta’sirini baholash.
+
 ## 8. Qaror talab qiladigan masalalar
 
 - Navbat xotiradami yoki diskda bo‘ladimi? Diskka matn yozish maxfiylik va `noforwards` talablariga bog‘liq; avtomatik qabul qilinmaydi.
