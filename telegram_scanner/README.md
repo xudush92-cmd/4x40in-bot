@@ -17,6 +17,11 @@ yuz bersa, bildirishnoma yetmasligi mumkin. Oddiy bildirishnomada xabar matni va
 bu forward emas. Asl xabar o'chirilsa, uning havolasi ishlamasligi mumkin.
 Himoyalangan xabar matni ko'chirilmaydi. Username bo'lmagan profil havolasi
 Telegram cheklovlari sababli ishlamasligi mumkin.
+Username yetishmasa, mos xabar uchun egasining sessiyasi orqali profilni
+qisqa muddat yangilashga uriniladi (har egaga kamida 3 soniya oraliq,
+0.8 soniya kutish va FloodWait pauzasi). Ko'rinadigan profil telefoni faqat
+shu egaga yuboriladi; boshqa akkauntning kontakt telefoni ulashilmaydi.
+Profil Telegram'da yashirilgan yoki olinmagan bo'lsa, uni ko'rsatib bo'lmaydi.
 
 ## O'rnatish
 

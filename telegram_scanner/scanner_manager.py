@@ -655,6 +655,39 @@ def _public_sender_view(sender):
     )
 
 
+# Faqat mos xabarda va username yo'q bo'lsa, egasining o'z sessiyasidan
+# yangilashga urinamiz. Tarmoq sekinlashsa bildirishnoma ushlanib qolmaydi.
+_PROFILE_LOOKUP_TIMEOUT = 0.8
+_PROFILE_LOOKUP_GAP = 3.0
+_profile_lookup_next: dict[int, float] = {}
+_profile_lookup_slots = asyncio.Semaphore(4)
+
+
+async def _owner_sender_refresh(owner_id, client, sender_id, sender):
+    if not sender_id or getattr(sender, "username", None):
+        return None
+    now = time.monotonic()
+    if _profile_lookup_next.get(owner_id, 0) > now or _profile_lookup_slots.locked():
+        return None
+    # Bitta akkauntga ketma-ket ko'p profil so'rovi yuborilmaydi.
+    _profile_lookup_next[owner_id] = now + _PROFILE_LOOKUP_GAP
+
+    async def lookup():
+        async with _profile_lookup_slots:
+            # Faqat egasining o'z entity keshi/access hash'i; boshqa akkaunt
+            # keltirgan entity yoki uning shaxsiy kontakt ma'lumotlari ishlatilmaydi.
+            peer = await client.get_input_entity(PeerUser(sender_id))
+            result = await client.get_entity(peer)
+            return result if isinstance(result, User) and result.id == sender_id else None
+    try:
+        return await asyncio.wait_for(lookup(), timeout=_PROFILE_LOOKUP_TIMEOUT)
+    except FloodWaitError as exc:
+        _profile_lookup_next[owner_id] = time.monotonic() + exc.seconds + 1
+    except (Exception, asyncio.TimeoutError):
+        pass
+    return None
+
+
 # A'zolik o'zgarganda (masalan, akkaunt guruhdan chiqarilsa) Telegram
 # UpdateChannel yuboradi — shunda 10 daqiqani kutmay darhol tekshiramiz.
 _MEMBERSHIP_RECHECK_DEBOUNCE = 30
@@ -880,8 +913,8 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
         if protected or protection_unknown:
             logger.info("[SCAN] protected-match owner=%s chat=%s", owner_id, chat_id)
             # Faqat himoya holati aniq bo'lsa, cheklangan ko'rinadigan
-            # ma'lumotni ko'rsatamiz. Xabar matnini yoki profilning yashirin
-            # telefon raqamini bildirishnomaga ko'chirmaymiz.
+            # ma'lumotni ko'rsatamiz. Xabar matni ko'chirilmaydi; profil
+            # telefoni faqat egasining o'z akkauntiga ko'rinsa ishlatiladi.
             include_details = protected and not protection_unknown
             sender_name, username, sender = None, None, None
             # Telethon ma'lumoti entity keshida bo'lmasa get_sender() None qaytarishi
@@ -892,6 +925,10 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
                     sender = getattr(event, "sender", None) or await event.get_sender()
                     if foreign_view:
                         sender = _public_sender_view(sender)
+                    refreshed = await _owner_sender_refresh(owner_id, client, sender_user_id, sender)
+                    if refreshed is not None:
+                        sender = refreshed
+                        foreign_view = False
                     if sender is not None:
                         sender_name = (
                             f"{getattr(sender, 'first_name', '') or ''} "
@@ -909,7 +946,7 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
                         "owner=%s chat=%s",
                         owner_id, chat_id, exc_info=True,
                     )
-            phone = find_phone_text(raw_text) if include_details else None
+            phone = find_phone_text(raw_text, sender if not foreign_view else None) if include_details else None
             matched_words = getattr(verdict, "matched", []) if include_details else []
             text = build_protected_notification_text(
                 group_title=group_title,
@@ -967,6 +1004,10 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
         sender = getattr(event, "sender", None) or await event.get_sender()
         if foreign_view:
             sender = _public_sender_view(sender)
+        refreshed = await _owner_sender_refresh(owner_id, client, sender_user_id, sender)
+        if refreshed is not None:
+            sender = refreshed
+            foreign_view = False
         sender_name, username, user_id = "Noma'lum", "Yo'q", getattr(sender, "id", None)
         if sender is not None:
             sender_name = (
@@ -981,7 +1022,7 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
             if is_sender_blocked(owner_id, sender_user_id):
                 return
 
-        phone = find_phone_text(raw_text, sender)
+        phone = find_phone_text(raw_text, sender if not foreign_view else None)
         text = build_notification_text(
             group_title=group_title,
             sender_name=sender_name,
