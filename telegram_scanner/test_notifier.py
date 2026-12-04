@@ -72,6 +72,27 @@ class TestNotificationText(unittest.TestCase):
         self.assertNotIn("Ball:", text)
         self.assertNotIn("Xabar matni:", text)
 
+    def test_protected_weight_details_escape_keywords_and_show_score(self):
+        text = build_protected_notification_text(
+            group_title="Guruh", message_link=None, include_details=True,
+            matched_words=['kerak', '<salbiy>'], match_mode='weight',
+            score=3, score_threshold=2, positive_weights={'kerak': 4},
+            negative_weights={'<salbiy>': -1})
+        self.assertIn('Ball:</b> 3 / 2', text)
+        self.assertIn('+4 kerak', text)
+        self.assertIn('-1 &lt;salbiy&gt;', text)
+        self.assertNotIn('<salbiy>', text)
+        self.assertNotIn('Xabar matni:</b>', text)
+
+    def test_protected_count_condition_and_unknown_protection(self):
+        args = dict(group_title='Guruh', message_link=None, include_details=True,
+                    matched_words=['kerak'], match_mode='count', required_count=2)
+        text = build_protected_notification_text(**args)
+        self.assertIn('Shart:</b> kamida 2 ta', text)
+        hidden = build_protected_notification_text(**args, protected=False)
+        self.assertNotIn('Shart:', hidden)
+        self.assertNotIn('kerak', hidden)
+
     def test_protected_details_are_suppressed_if_protection_is_not_confirmed(self):
         text = build_protected_notification_text(
             group_title="Guruh",

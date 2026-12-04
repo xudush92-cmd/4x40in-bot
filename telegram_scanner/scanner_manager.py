@@ -958,6 +958,12 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
                 user_id=protected_sender_id,
                 phone=phone,
                 matched_words=matched_words,
+                match_mode=getattr(verdict, "mode", None),
+                required_count=getattr(verdict, "required", None),
+                score=getattr(verdict, "score", None),
+                score_threshold=getattr(verdict, "threshold", None),
+                positive_weights=getattr(verdict, "positives", None),
+                negative_weights=getattr(verdict, "negatives", None),
             )
             markup = build_protected_notification_markup(
                 message_link,

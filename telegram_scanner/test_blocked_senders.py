@@ -118,7 +118,8 @@ class TestBlockedSenders(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any(b.get('callback_data', '').startswith('bsp:') for row in markup['inline_keyboard'] for b in row))
 
     async def test_protected_card_keeps_no_raw_text_and_has_block_button(self):
-        verdict = SimpleNamespace(ok=True, matched=['kerak'], mode='weight', required=1)
+        verdict = SimpleNamespace(ok=True, matched=['kerak'], mode='weight', required=1,
+                                  score=3, threshold=2, positives={'kerak': 4}, negatives={'minus': -1})
         event = SimpleNamespace(chat_id=-100123456, is_private=False, raw_text='maxfiy xabar', out=False,
             id=15, sender_id=500, message=SimpleNamespace(from_id=PeerUser(user_id=500), noforwards=True, sticker=None),
             get_chat=AsyncMock(return_value=SimpleNamespace(title='test', username='grouptest', noforwards=True)),
@@ -131,6 +132,9 @@ class TestBlockedSenders(unittest.IsolatedAsyncioTestCase):
              patch.object(sm, 'increment_counter'):
             await client.handler(event)
         self.assertNotIn('maxfiy xabar', send.await_args.args[0])
+        self.assertIn('Ball:</b> 3 / 2', send.await_args.args[0])
+        self.assertIn('+4 kerak', send.await_args.args[0])
+        self.assertIn('-1 minus', send.await_args.args[0])
         markup = send.await_args.args[1]
         self.assertTrue(any(b.get('callback_data') == 'bsp:500' for row in markup['inline_keyboard'] for b in row))
 

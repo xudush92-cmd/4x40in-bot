@@ -292,6 +292,21 @@ def build_protected_notification_markup(
     return {"inline_keyboard": rows} if rows else None
 
 
+def _match_condition_lines(match_mode, required_count, score, score_threshold,
+                           positive_weights, negative_weights):
+    if match_mode == "weight" and score is not None and score_threshold is not None:
+        lines = [f"⚖️ <b>Ball:</b> {float(score):g} / {float(score_threshold):g} — o'tdi"]
+        details = [f"{float(weight):+g} {html.escape(str(word))}"
+                   for weights in (positive_weights or {}, negative_weights or {})
+                   for word, weight in weights.items()]
+        if details:
+            lines.append("🔎 <b>Mosgan vaznlar:</b> " + ", ".join(details))
+        return lines
+    if match_mode == "count" and required_count is not None:
+        return [f"🔔 <b>Shart:</b> kamida {int(required_count)} ta — bajarildi"]
+    return []
+
+
 def build_protected_notification_text(
     *,
     group_title: str,
@@ -303,6 +318,12 @@ def build_protected_notification_text(
     user_id: int | str | None = None,
     phone: str | None = None,
     matched_words=None,
+    match_mode: str | None = None,
+    required_count: int | None = None,
+    score: float | None = None,
+    score_threshold: float | None = None,
+    positive_weights: dict | None = None,
+    negative_weights: dict | None = None,
 ) -> str:
     """Xom matnsiz, faqat ruxsat etilgan ko'rinadigan ma'lumotli ogohlantirish.
 
@@ -347,6 +368,8 @@ def build_protected_notification_text(
         lines.extend(["", f"📞 <b>Telefon:</b> {esc(phone_text)}"])
         words = list(dict.fromkeys(str(word) for word in (matched_words or []) if word))
         lines.extend(["", f"🔑 {esc(', '.join(words)) if words else '—'}"])
+        lines.extend(_match_condition_lines(match_mode, required_count, score, score_threshold,
+                                            positive_weights, negative_weights))
         lines.extend(["", "🔒 Xabar matni himoya sabab ko'rsatilmaydi."])
     else:
         lines.append(
@@ -423,23 +446,8 @@ def build_notification_text(
         "",
         f"🔑 {esc(', '.join(matched_words)) if matched_words else '—'}",
     ]
-    if match_mode == "weight":
-        score_value = float(score or 0.0)
-        threshold_value = float(score_threshold or 0.0)
-        lines.append(
-            f"⚖️ <b>Ball:</b> {score_value:g} / {threshold_value:g} — o'tdi"
-        )
-        details = []
-        for word, weight in (positive_weights or {}).items():
-            details.append(f"+{float(weight):g} {esc(str(word))}")
-        for word, weight in (negative_weights or {}).items():
-            details.append(f"{float(weight):g} {esc(str(word))}")
-        if details:
-            lines.append("🔎 <b>Mosgan vaznlar:</b> " + ", ".join(details))
-    else:
-        lines.append(
-            f"🔔 <b>Shart:</b> kamida {int(required_count)} ta — bajarildi"
-        )
+    lines.extend(_match_condition_lines(match_mode, required_count, score, score_threshold,
+                                        positive_weights, negative_weights))
     lines.extend([
         sep,
         profile_line,
