@@ -365,8 +365,8 @@ def account_status_text(user_id: int) -> str:
         )
     elif status_code == "mismatch":
         conn = "⚠️ boshqa akkauntga tegishli — qayta ulash kerak"
-    elif status_code == "temporary":
-        conn = "⏳ vaqtincha uzilgan — qayta ulanishga uriniladi"
+    elif status_code in {"temporary", "error"}:
+        conn = "⏳ ulanishda vaqtinchalik muammo — qayta ulanishga uriniladi"
     else:
         conn = "✅ Telegram akkaunt ulangan"
     phone_text = phone or "—"
