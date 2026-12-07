@@ -1693,7 +1693,12 @@ async def user_scanner_toggle(message: types.Message, state: FSMContext):
     enable = (message.text or "").strip() == BTN_SCAN_RESUME
     set_user_scanner_enabled(uid, enable)
     if enable:
-        text = "🟢 <b>Skaner yoqildi.</b>\nGuruhlaringiz yana kuzatiladi."
+        # Bu tugma faqat sozlamani o'zgartiradi; sessiya, tarif yoki
+        # haqiqiy xabar yetkazilishini tasdiqlamaydi.
+        text = ("🟢 <b>Skaner sozlamasi yoqildi.</b>\n"
+                "Guruhlar kuzatilishi uchun akkaunt ulangan, tarif faol "
+                "va guruhlar kuzatuvda bo'lishi kerak. "
+                "📱 Akkaunt holatini tekshiring.")
     else:
         text = ("🔴 <b>Skaner to'xtatildi.</b>\nBarcha guruhlaringizdan "
                 "xabar kelishi to'xtaydi (guruhlar o'chmaydi).")
@@ -3475,11 +3480,20 @@ async def _show_account_groups(
         inline_keyboard=[manual_row, [_close_button()]]
     )
     if dialogs is None:
-        await message.answer(
-            "⚠️ Sessiya hozir onlayn emas yoki ro'yxat olinmadi.\n"
-            "Guruhni qo'lda kiritishingiz mumkin.",
-            reply_markup=fallback_markup,
-        )
+        # Dialog so'rovi sessiya bekor qilinganini endigina aniqlagan bo'lishi
+        # mumkin; eski klaviatura o'rniga qayta ulash menyusini ko'rsatamiz.
+        if not user_connected(uid):
+            await message.answer(
+                "⚠️ Sessiya ulanmagan yoki bekor qilingan. "
+                "🔑 Login orqali qayta ulang.", reply_markup=menu_for(uid),
+            )
+        else:
+            await message.answer(
+                "⚠️ Sessiya hozir onlayn emas yoki ro'yxat olinmadi.\n"
+                "Guruhni qo'lda kiritishingiz mumkin. "
+                "📱 Akkaunt holatini va tarifni tekshiring.",
+                reply_markup=fallback_markup,
+            )
         return
     if not dialogs:
         await message.answer(

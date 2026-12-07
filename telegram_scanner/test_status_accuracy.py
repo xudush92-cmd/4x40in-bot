@@ -124,6 +124,47 @@ class TestWarningDelivery(unittest.IsolatedAsyncioTestCase):
             notify.assert_not_awaited()
             self.assertIs(sm._clients[101], new)
 
+    async def test_dialogs_auth_error_marks_only_owner_invalid(self):
+        from telethon.errors import AuthKeyUnregisteredError
+        client = SimpleNamespace(is_connected=lambda: True,
+                                 get_dialogs=AsyncMock(side_effect=AuthKeyUnregisteredError(request=None)))
+        with patch.dict(sm._clients, {101: client}, clear=True), \
+             patch.object(sm, '_mark_revoked_session', new_callable=AsyncMock) as mark:
+            self.assertIsNone(await sm.list_user_dialogs(101))
+            mark.assert_awaited_once_with(101, client)
+
+    async def test_dialogs_network_error_does_not_revoke(self):
+        client = SimpleNamespace(is_connected=lambda: True,
+                                 get_dialogs=AsyncMock(side_effect=ConnectionError('offline')))
+        with patch.dict(sm._clients, {101: client}, clear=True), \
+             patch.object(sm, '_mark_revoked_session', new_callable=AsyncMock) as mark:
+            self.assertIsNone(await sm.list_user_dialogs(101))
+            mark.assert_not_awaited()
+
+    async def test_scanner_toggle_does_not_claim_groups_are_online(self):
+        message = SimpleNamespace(from_user=SimpleNamespace(id=101), text=bot.BTN_SCAN_RESUME,
+                                  answer=AsyncMock())
+        state = SimpleNamespace(clear=AsyncMock())
+        with patch.object(bot, 'set_user_scanner_enabled') as enabled, \
+             patch.object(bot, 'is_admin', return_value=False), \
+             patch.object(bot, 'user_menu_for', return_value=None):
+            await bot.user_scanner_toggle(message, state)
+        enabled.assert_called_once_with(101, True)
+        text = message.answer.await_args.args[0]
+        self.assertIn('sozlamasi yoqildi', text)
+        self.assertNotIn('yana kuzatiladi', text)
+        self.assertIn('tarif faol', text)
+
+    async def test_dialog_auth_failure_refreshes_login_menu(self):
+        message = SimpleNamespace(answer=AsyncMock())
+        state = SimpleNamespace(update_data=AsyncMock())
+        with patch.object(bot, 'user_connected', side_effect=[True, False]), \
+             patch.object(bot, 'menu_for', return_value='login-menu'), \
+             patch.object(sm, 'list_user_dialogs', new_callable=AsyncMock, return_value=None):
+            await bot._show_account_groups(message, 101, state)
+        self.assertIn('Login', message.answer.await_args.args[0])
+        self.assertEqual(message.answer.await_args.kwargs['reply_markup'], 'login-menu')
+
     async def test_expiry_marks_only_success_and_continues_after_error(self):
         rows = []
         for uid in (1, 2, 3):
