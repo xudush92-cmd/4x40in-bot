@@ -12,6 +12,8 @@ from collections import defaultdict, deque
 from telethon import TelegramClient
 from telethon.errors import (
     FloodWaitError,
+    UnauthorizedError,
+    AuthKeyError,
     PhoneCodeExpiredError,
     PhoneCodeInvalidError,
     PhoneNumberBannedError,
@@ -219,10 +221,14 @@ async def check_session(session_str: str):
     client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
     try:
         await asyncio.wait_for(client.connect(), timeout=20)
-        if not await client.is_user_authorized():
-            return "invalid", None
+        # is_user_authorized() Telethon 1.34 da har qanday RPCErrorni
+        # False deb keshlashi mumkin (jumladan vaqtinchalik xatolar).
+        # get_me() esa Unauthorized holatda None qaytaradi; boshqa xatolar
+        # quyidagi handlerlarda vaqtinchalik deb qoladi.
         me = await client.get_me()
-        return "ok", me
+        return ("ok", me) if me is not None else ("invalid", None)
+    except (UnauthorizedError, AuthKeyError):
+        return "invalid", None
     except FloodWaitError:
         return "temporary", None
     except asyncio.TimeoutError:

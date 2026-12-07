@@ -61,7 +61,7 @@ from database import (
     set_session_status,
     set_user_last_found,
 )
-from login_manager import revoke_session
+from login_manager import revoke_session, check_session
 from filters import evaluate, summary_line
 from session_crypto import decrypt_session
 from notifier import (
@@ -1163,6 +1163,53 @@ async def _mark_revoked_session(owner_id: int, client) -> None:
         return
     set_session_status(owner_id, "invalid")
     await _notify_session_problem(owner_id, invalid=True)
+
+
+# Faqat foydalanuvchi o'zi /start yoki akkaunt holatini ochganda, offline
+# saqlangan sessiyani tekshiramiz; fon rejimida ommaviy so'rov yuborilmaydi.
+_session_check_next: dict[int, float] = {}
+_session_check_slots = asyncio.Semaphore(4)
+
+
+async def check_owner_session_on_request(owner_id: int) -> str:
+    row = get_user_full(owner_id)
+    if not row:
+        return "missing"
+    if row[3] or row[10]:
+        return "skipped"
+    if not row[8]:
+        return "missing"
+    if (row[11] or "").lower() in {"invalid", "mismatch"}:
+        return "invalid"
+    if owner_id in _clients or owner_id in _starting:
+        return "skipped"
+    now = time.monotonic()
+    if _session_check_next.get(owner_id, 0) > now or _session_check_slots.locked():
+        return "temporary"
+    _session_check_next[owner_id] = now + 30
+    session_enc = row[8]
+    session_str = decrypt_session(session_enc)
+    if not session_str:
+        # Kalit noto'g'ri bo'lishi ham mumkin, sessiyani o'chirmaymiz.
+        return "temporary"
+    _starting.add(owner_id)
+    try:
+        async with _session_check_slots:
+            status, me = await asyncio.wait_for(check_session(session_str), timeout=10)
+        current = get_user_full(owner_id)
+        if (not current or current[8] != session_enc or current[3] or current[10]
+                or owner_id in _clients):
+            return "skipped"
+        if status == "invalid" or (status == "ok" and me is not None and me.id != owner_id):
+            set_session_status(owner_id, "invalid")
+            return "invalid"
+        if status == "ok" and me is not None and me.id == owner_id:
+            return "ok"
+        return "temporary"
+    except (Exception, asyncio.TimeoutError):
+        return "temporary"
+    finally:
+        _starting.discard(owner_id)
 
 
 async def start_user_client(owner_id: int) -> bool:
