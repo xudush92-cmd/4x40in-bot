@@ -15,7 +15,7 @@ import time
 from collections import OrderedDict, deque
 
 from telethon import TelegramClient, events, utils, __version__ as TELETHON_VERSION
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, UnauthorizedError, AuthKeyError
 from telethon.sessions import StringSession
 from telethon.tl.functions.messages import GetPeerDialogsRequest
 from telethon.errors import (
@@ -147,9 +147,21 @@ def _record_session_event(owner_id: int, event: str) -> None:
         logger.warning("Sessiya hodisasi diagnostikasi yozilmadi")
 
 
+async def _check_revoked_clients() -> None:
+    # Telethon 1.34.0 update loop faqat tasdiqlangan auth xatolarini shu
+    # maydonga yozadi. Vaqtinchalik tarmoq xatosi login bekor degani emas.
+    if TELETHON_VERSION != "1.34.0":
+        return
+    for owner_id, client in tuple(_clients.items()):
+        error = getattr(client, "_updates_error", None)
+        if isinstance(error, (UnauthorizedError, AuthKeyError)):
+            await _mark_revoked_session(owner_id, client)
+
+
 async def _session_health_loop():
     while True:
         _sample_session_health()
+        await _check_revoked_clients()
         await asyncio.sleep(_SESSION_HEALTH_INTERVAL)
 
 
@@ -1088,6 +1100,8 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
 _NOTIFY_COOLDOWN = 6 * 3600  # 6 soat
 _last_session_notice: dict[int, float] = {}
 _last_session_notice_attempt: dict[int, float] = {}
+_last_session_notice_kind: dict[int, bool] = {}
+_last_session_attempt_kind: dict[int, bool] = {}
 _SESSION_NOTICE_RETRY = 300  # muvaffaqiyatsiz urinishdan keyin 5 daqiqa
 
 
@@ -1098,36 +1112,54 @@ async def _notify_session_problem(owner_id: int, *, invalid: bool) -> None:
     xabar jimgina yo'qoladi. Shuning uchun aniq sabab va yechim yoziladi.
     """
     now = time.time()
+    previous_kind = _last_session_notice_kind.get(owner_id)
     if owner_id in _last_session_notice and now - _last_session_notice[owner_id] < _NOTIFY_COOLDOWN:
-        return
-    if owner_id in _last_session_notice_attempt and now - _last_session_notice_attempt[owner_id] < _SESSION_NOTICE_RETRY:
+        if not invalid or previous_kind is not False:
+            return
+    if (owner_id in _last_session_notice_attempt and
+            now - _last_session_notice_attempt[owner_id] < _SESSION_NOTICE_RETRY and
+            not (invalid and _last_session_attempt_kind.get(owner_id) is False)):
         return
     _last_session_notice_attempt[owner_id] = now
+    _last_session_attempt_kind[owner_id] = invalid
     if invalid:
         text = (
             "⚠️ <b>Telegram sessiyangiz uzilgan.</b>\n\n"
             "Akkauntdan chiqilgan yoki sessiya bekor qilingan, shu sababli "
             "guruhlaringiz kuzatilmayapti va xabar kelmaydi.\n\n"
-            "🔑 <b>Login</b> tugmasi orqali qayta kiring — sessiya "
-            "tasdiqlangach skaner yana ishlaydi."
+            "Pastdagi 🔑 <b>Akkauntni ulash</b> tugmasi orqali qayta kiring."
         )
     else:
         text = (
             "⚠️ <b>Akkauntga ulanishda xato.</b>\n\n"
             "Server Telegramga ulanmoqda, lekin sessiya hozircha "
             "ko'tarilmadi. Skaner vaqtincha ishlamasligi mumkin.\n"
-            "Muammo davom etsa 🔑 <b>Login</b> dan qayta kiring."
+            "Avtomatik qayta ulanishga uriniladi. Muammo davom etsa "
+            "📱 <b>Akkaunt holati</b>ni tekshiring."
         )
     try:
-        sent = await send_to_bot_api(text, chat_id=owner_id)
+        markup = {"inline_keyboard": [[{"text": "🔑 Akkauntni ulash", "callback_data": "sess_in"}]]} if invalid else None
+        sent = await send_to_bot_api(text, markup, chat_id=owner_id)
     except Exception:
         sent = False
         logger.exception("Sessiya ogohlantirishida xato owner=%s", owner_id)
     if sent:
         _last_session_notice[owner_id] = now
+        _last_session_notice_kind[owner_id] = invalid
         logger.warning("[SESSION] ogohlantirish yuborildi owner=%s invalid=%s", owner_id, invalid)
     else:
         logger.warning("[SESSION] ogohlantirish yuborilmadi owner=%s", owner_id)
+
+
+async def _mark_revoked_session(owner_id: int, client) -> None:
+    # Bir vaqtning o'zida qayta login yangi client o'rnatgan bo'lsa unga tegmaymiz.
+    if _clients.get(owner_id) is not client:
+        return
+    await stop_user_client(owner_id)
+    if owner_id in _clients or owner_id in _starting:
+        return
+    set_session_status(owner_id, "invalid")
+    await _notify_session_problem(owner_id, invalid=True)
 
 
 async def start_user_client(owner_id: int) -> bool:
@@ -1191,6 +1223,14 @@ async def _start_user_client(owner_id: int) -> bool:
             await client.disconnect()
             await _notify_session_problem(owner_id, invalid=True)
             return False
+    except (UnauthorizedError, AuthKeyError):
+        set_session_status(owner_id, "invalid")
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        await _notify_session_problem(owner_id, invalid=True)
+        return False
     except Exception as exc:
         _start_error[owner_id] = f"Telegramga ulanmadi: {type(exc).__name__}"
         logger.warning("Sessiya start xato owner=%s", owner_id, exc_info=True)
@@ -1208,6 +1248,9 @@ async def _start_user_client(owner_id: int) -> bool:
     set_session_status(owner_id, "active")
     ready.set()
     _last_session_notice.pop(owner_id, None)
+    _last_session_notice_attempt.pop(owner_id, None)
+    _last_session_notice_kind.pop(owner_id, None)
+    _last_session_attempt_kind.pop(owner_id, None)
     logger.info("[SESSION] owner=%s client ishga tushdi", owner_id)
     asyncio.create_task(_resolve_owner_groups(owner_id, client))
     return True
@@ -1301,7 +1344,14 @@ async def _sync_loop():
                         await client.connect()
                         if not client.is_connected():
                             raise ConnectionError("ulanmadi")
+                        me = await asyncio.wait_for(client.get_me(), timeout=10)
+                        if me is None or me.id != uid:
+                            await _mark_revoked_session(uid, client)
+                            continue
                         _record_session_event(uid, "reconnect_succeeded")
+                    except (UnauthorizedError, AuthKeyError):
+                        await _mark_revoked_session(uid, client)
+                        continue
                     except Exception:
                         _record_session_event(uid, "reconnect_failed")
                         logger.warning("[SESSION] owner=%s qayta tiklanmadi", uid)

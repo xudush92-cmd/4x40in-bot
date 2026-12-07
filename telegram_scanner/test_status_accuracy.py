@@ -75,6 +75,55 @@ class TestWarningDelivery(unittest.IsolatedAsyncioTestCase):
         sm._last_session_notice.pop(owner, None)
         sm._last_session_notice_attempt.pop(owner, None)
 
+    async def test_invalid_warning_has_private_login_button_and_escalates(self):
+        uid = 333333
+        for store in (sm._last_session_notice, sm._last_session_notice_attempt,
+                      sm._last_session_notice_kind, sm._last_session_attempt_kind):
+            store.pop(uid, None)
+        send = AsyncMock(return_value=True)
+        with patch.object(sm, 'send_to_bot_api', send), patch.object(sm.time, 'time', return_value=10000):
+            await sm._notify_session_problem(uid, invalid=False)
+            await sm._notify_session_problem(uid, invalid=True)
+        self.assertEqual(send.await_count, 2)
+        call = send.await_args
+        self.assertEqual(call.kwargs['chat_id'], uid)
+        self.assertEqual(call.args[1]['inline_keyboard'][0][0]['callback_data'], 'sess_in')
+        self.assertIsNone(send.await_args_list[0].args[1])
+
+    async def test_only_telethon_auth_errors_trigger_revocation(self):
+        from telethon.errors import AuthKeyUnregisteredError
+        invalid = SimpleNamespace(_updates_error=AuthKeyUnregisteredError(request=None))
+        transient = SimpleNamespace(_updates_error=ConnectionError('network'))
+        with patch.dict(sm._clients, {101: invalid, 202: transient}, clear=True), \
+             patch.object(sm, 'TELETHON_VERSION', '1.34.0'), \
+             patch.object(sm, '_mark_revoked_session', new_callable=AsyncMock) as mark:
+            await sm._check_revoked_clients()
+        mark.assert_awaited_once_with(101, invalid)
+
+    async def test_revoked_session_changes_only_affected_owner(self):
+        first = SimpleNamespace(disconnect=AsyncMock())
+        second = SimpleNamespace(disconnect=AsyncMock())
+        with patch.dict(sm._clients, {101: first, 202: second}, clear=True), \
+             patch.object(sm, 'set_session_status') as status, \
+             patch.object(sm, '_notify_session_problem', new_callable=AsyncMock) as notify:
+            await sm._mark_revoked_session(101, first)
+            self.assertNotIn(101, sm._clients)
+            self.assertIs(sm._clients[202], second)
+            status.assert_called_once_with(101, 'invalid')
+            notify.assert_awaited_once_with(101, invalid=True)
+            second.disconnect.assert_not_awaited()
+
+    async def test_stale_client_cannot_mark_replacement_invalid(self):
+        old = SimpleNamespace(disconnect=AsyncMock())
+        new = SimpleNamespace(disconnect=AsyncMock())
+        with patch.dict(sm._clients, {101: new}, clear=True), \
+             patch.object(sm, 'set_session_status') as status, \
+             patch.object(sm, '_notify_session_problem', new_callable=AsyncMock) as notify:
+            await sm._mark_revoked_session(101, old)
+            status.assert_not_called()
+            notify.assert_not_awaited()
+            self.assertIs(sm._clients[101], new)
+
     async def test_expiry_marks_only_success_and_continues_after_error(self):
         rows = []
         for uid in (1, 2, 3):
