@@ -333,6 +333,15 @@ def user_connected(user_id: int) -> bool:
     return (row[11] or "").lower() not in _BROKEN_SESSION_STATES
 
 
+async def _check_saved_session_on_request(user_id: int) -> str:
+    try:
+        import scanner_manager
+        return await scanner_manager.check_owner_session_on_request(user_id)
+    except Exception:
+        logger.warning("Sessiya holatini tekshirib bo'lmadi")
+        return "temporary"
+
+
 def user_menu_for(user_id: int) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=user_menu_keyboard(
@@ -657,12 +666,20 @@ async def cmd_start(message: types.Message, state: FSMContext):
         except Exception:
             logger.exception("Yangi foydalanuvchi haqida adminga yuborilmadi")
 
+    session_check = await _check_saved_session_on_request(user.id)
     row = get_user(user.id)
+    session_notice = (
+        "\n\n🔑 Telegram sessiyangiz mavjud emas yoki bekor qilingan. Login tugmasi orqali ulang."
+        if session_check in {"missing", "invalid"} else
+        "\n\n⏳ Sessiya holati hozir tekshirilmadi; keyinroq qayta urinib ko'ring."
+        if session_check == "temporary" else ""
+    )
     await message.answer(
         "Assalomu alaykum! 👋 Mijozlar xabarlarini qabul qilish "
         "botiga xush kelibsiz.\n\n"
         + subscription_text(row)
-        + "\n\nTarif faol bo'lsa, topilgan xabarlar shu chatga keladi.",
+        + "\n\nTarif faol bo'lsa, topilgan xabarlar shu chatga keladi."
+        + session_notice,
         parse_mode="HTML",
         reply_markup=user_menu_for(user.id),
     )
@@ -1230,6 +1247,9 @@ async def registration_reject(callback: types.CallbackQuery):
 async def account_status(message: types.Message, state: FSMContext):
     await state.clear()
     uid = message.from_user.id
+    session_check = await _check_saved_session_on_request(uid)
+    check_note = ("\n\n⏳ Sessiya holati hozir tekshirilmadi; keyinroq qayta urinib ko'ring."
+                  if session_check == "temporary" else "")
     # Admin ham o'z akkauntini shu yerdan boshqaradi: menyuda 🔑 Login
     # tugmasi yo'q, u faqat kerak bo'lganda shu ekranda chiqadi.
     if is_admin(uid):
@@ -1249,14 +1269,14 @@ async def account_status(message: types.Message, state: FSMContext):
         rows.append([InlineKeyboardButton(
             text="🔄 Skanerni qayta yuklash", callback_data="sreload")])
         await message.answer(
-            account_status_text(uid),
+            account_status_text(uid) + check_note,
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None,
         )
         return
     # Sessiya bekor bo'lsa menyuda 🔑 Login qaytadi — odam qayta ulanadi.
     await message.answer(
-        account_status_text(uid),
+        account_status_text(uid) + check_note,
         parse_mode="HTML",
         reply_markup=user_menu_for(uid),
     )
