@@ -439,6 +439,9 @@ async def list_user_dialogs(owner_id: int, limit: int | None = None):
         return None
     try:
         dialogs = await client.get_dialogs(limit=limit)
+    except (UnauthorizedError, AuthKeyError):
+        await _mark_revoked_session(owner_id, client)
+        return None
     except Exception:
         logger.warning("Dialoglar xato owner=%s", owner_id, exc_info=True)
         return None
