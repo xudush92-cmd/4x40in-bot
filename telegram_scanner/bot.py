@@ -265,11 +265,10 @@ def scan_panel_keyboard(uid: int) -> list:
 
 
 def user_menu_keyboard(connected: bool = True, scanner_enabled: bool = True):
-    """Foydalanuvchi menyusi: bitta UMUMIY Stop/Start + skaner testi bor."""
+    """Foydalanuvchi menyusi va shaxsiy skaner boshqaruvi."""
     if not connected:
         return [
             [KeyboardButton(text=BTN_LOGIN)],
-            [KeyboardButton(text=BTN_HELP)],
         ]
     toggle = BTN_SCAN_PAUSE if scanner_enabled else BTN_SCAN_RESUME
     return [
@@ -277,8 +276,7 @@ def user_menu_keyboard(connected: bool = True, scanner_enabled: bool = True):
         [KeyboardButton(text=toggle)],
         [KeyboardButton(text=BTN_GROUP_ADD), KeyboardButton(text=BTN_GROUPS)],
         [KeyboardButton(text=BTN_STATS), KeyboardButton(text=BTN_ACCOUNT)],
-        [KeyboardButton(text=BTN_TEST), KeyboardButton(text=BTN_COUNT)],
-        [KeyboardButton(text=BTN_BLOCKED), KeyboardButton(text=BTN_HELP)],
+        [KeyboardButton(text=BTN_BLOCKED)],
     ]
 
 
