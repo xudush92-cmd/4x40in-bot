@@ -3855,7 +3855,7 @@ def _admin_user_card_text(row) -> str:
     elif session_enc:
         session_line = (
             f"{'✅ Ulangan, client onlayn' if client_online else '⚠️ Sessiya bor, client offline'}"
-            f" ({html.escape(session_status or 'unknown')})"
+            f" ({html.escape(_short_text(session_status or 'unknown', 24))})"
         )
     else:
         session_line = "❌ Telegram akkaunt ulanmagan"
@@ -3901,36 +3901,23 @@ def _admin_user_card_text(row) -> str:
     else:
         working_line = "✅ Sozlamalar tayyor, sessiya ulangan"
 
-    if groups:
-        group_lines = []
-        for index, g in enumerate(groups, 1):
-            name = _short_text(g[4] or g[2] or "Nomsiz guruh")
-            if g[6] == "ok":
-                state = "✅ ulangan"
-            elif g[6] == "pending":
-                state = "⏳ tekshiruvda"
-            else:
-                state = f"⚠️ xato: {_short_text(g[7] or 'nomaʼlum', 55)}"
-            group_lines.append(
-                f"{index}. {html.escape(name)} — {state}"
-            )
-        groups_text = "\n".join(group_lines)
-    else:
-        groups_text = "Guruh qo'shilmagan"
-
     last_found_text = (
         time.strftime("%d.%m.%Y %H:%M", time.localtime(last_found))
         if last_found else "hali yo'q"
     )
     created_text = format_date(created) if created else "—"
-    display_name = full_name or first_name or "—"
-    username_text = f"@{html.escape(uname)}" if uname else "username yo'q"
+    # Ro'yxatdan o'tish maydonlari foydalanuvchi tomonidan kiritiladi;
+    # matn Telegram limitidan oshib ketmasligi uchun ularni cheklaymiz.
+    display_name = _short_text(full_name or first_name or "—", 64)
+    username = _short_text(uname or "", 40)
+    username_text = f"@{html.escape(username)}" if username else "username yo'q"
+    phone_text = _short_text(phone or "—", 32)
 
     return (
         "👤 <b>Foydalanuvchi kartochkasi</b>\n\n"
         f"👤 Ism: <b>{html.escape(display_name)}</b> ({username_text})\n"
         f"🆔 ID: <code>{uid}</code>\n"
-        f"📱 Telefon: <b>{html.escape(phone or '—')}</b>\n"
+        f"📱 Telefon: <b>{html.escape(phone_text)}</b>\n"
         f"🗓 Ro'yxatdan o'tgan: {created_text}\n\n"
         f"💳 Tarif: {tariff_line}\n"
         f"🔐 Sessiya: {session_line}\n"
@@ -3942,11 +3929,79 @@ def _admin_user_card_text(row) -> str:
         f"👥 <b>Guruhlari: {len(groups)} ta</b> "
         f"(ulangan: {len(ok_groups)}, tekshiruvda: {len(pending_groups)}, "
         f"xato: {len(error_groups)})\n"
-        f"{groups_text}\n\n"
+        "Barcha guruh nomlarini pastdagi «👥 Guruhlar» tugmasidan ko'ring.\n\n"
         "📊 <b>Statistikasi</b>\n"
         f"🚖 Filtrdan o‘tgan xabarlar: <b>{get_user_counter(uid, 'leads_found')}</b> ta\n"
         f"🕐 Oxirgi topilgan xabar: {last_found_text}"
     )
+
+
+
+ADMIN_USER_GROUPS_PAGE_SIZE = 6
+
+
+def _admin_user_groups_page(uid: int, page: int):
+    """Admin uchun guruh nomlari va holatlarini kichik sahifalarda ko'rsatadi."""
+    user = get_user_full(uid)
+    groups = get_user_groups(uid) if user else []
+    total = len(groups)
+    pages = max(1, (total + ADMIN_USER_GROUPS_PAGE_SIZE - 1) // ADMIN_USER_GROUPS_PAGE_SIZE)
+    page = min(max(0, page), pages - 1)
+    display_name = _short_text((user[6] or user[1] or "Nomsiz") if user else "Noma'lum", 48)
+    lines = [
+        "👥 <b>Foydalanuvchi guruhlari</b>",
+        f"👤 {html.escape(display_name)} · jami {total} ta",
+        f"Sahifa: {page + 1}/{pages}",
+        "",
+    ]
+    start = page * ADMIN_USER_GROUPS_PAGE_SIZE
+    for index, group in enumerate(
+        groups[start:start + ADMIN_USER_GROUPS_PAGE_SIZE], start + 1
+    ):
+        gid, _owner, _input_value, chat_id, title, is_active, status, last_error = group
+        # input_value chiqarilmaydi: unda yopiq taklif havolasi bo'lishi mumkin.
+        public_name = _public_group_username(_input_value)
+        name = _short_text(title or (f"@{public_name}" if public_name else f"Guruh #{gid}"), 48)
+        if status == "ok":
+            state = "✅ Ulangan va kuzatuvda" if is_active else "⏸ Ulangan, faol emas"
+        elif status == "pending":
+            state = "⏳ Tekshiruvda"
+        elif status == "left":
+            state = "🚪 A'zolik yo'q"
+        elif status == "duplicate":
+            state = "🔁 Takror yozuv — kuzatilmaydi"
+        else:
+            state = "⚠️ Xato"
+            if last_error:
+                state += f": {html.escape(_short_text(last_error, 48))}"
+        chat_part = (
+            f" · ID <code>{html.escape(_short_text(str(chat_id), 24))}</code>"
+            if chat_id is not None else ""
+        )
+        lines.append(f"{index}. <b>{html.escape(name)}</b>\n   {state}{chat_part}")
+    if not groups:
+        lines.append("Guruh qo'shilmagan.")
+
+    buttons = []
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(
+            text="⬅️ Oldingi", callback_data=f"ugroups:{uid}:{page - 1}"
+        ))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton(
+            text="Keyingi ➡️", callback_data=f"ugroups:{uid}:{page + 1}"
+        ))
+    if nav:
+        buttons.append(nav)
+    buttons.append([InlineKeyboardButton(
+        text="↩️ Kartochkaga qaytish", callback_data=f"ucard:{uid}"
+    )])
+    buttons.append([InlineKeyboardButton(
+        text="👥 Foydalanuvchilar ro'yxati", callback_data="uback"
+    )])
+    buttons.append([_close_button()])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 def _user_keyboard(uid: int, blocked: int, with_back: bool = True) -> InlineKeyboardMarkup:
@@ -3966,6 +4021,9 @@ def _user_keyboard(uid: int, blocked: int, with_back: bool = True) -> InlineKeyb
             ),
             block_btn,
         ],
+        [InlineKeyboardButton(
+            text="👥 Guruhlar ro'yxati", callback_data=f"ugroups:{uid}:0"
+        )],
         [
             InlineKeyboardButton(
                 text="🔄 Kartochkani yangilash",
@@ -4056,12 +4114,33 @@ async def open_user_card(callback: types.CallbackQuery):
     if not row:
         await callback.answer("Foydalanuvchi topilmadi.", show_alert=True)
         return
-    await callback.message.edit_text(
+    await _answer_quietly(callback)
+    await _edit_quietly(
+        callback.message,
         _admin_user_card_text(row),
         parse_mode="HTML",
         reply_markup=_user_keyboard(row[0], row[3], with_back=True),
     )
-    await callback.answer()
+
+
+@dp.callback_query(AdminFilter(), F.data.startswith("ugroups:"))
+async def admin_user_groups_page_callback(callback: types.CallbackQuery):
+    try:
+        _prefix, uid_text, page_text = (callback.data or "").split(":")
+        user_id, page = int(uid_text), int(page_text)
+        if user_id <= 0 or page < 0 or page > 10000:
+            raise ValueError
+    except (ValueError, AttributeError):
+        await callback.answer("Noto'g'ri sahifa.", show_alert=True)
+        return
+    if not get_user_full(user_id):
+        await callback.answer("Foydalanuvchi topilmadi.", show_alert=True)
+        return
+    await _answer_quietly(callback)
+    text, markup = _admin_user_groups_page(user_id, page)
+    await _edit_quietly(
+        callback.message, text, parse_mode="HTML", reply_markup=markup
+    )
 
 
 @dp.callback_query(AdminFilter(), F.data == "uback")
@@ -4082,7 +4161,8 @@ async def back_to_users(callback: types.CallbackQuery):
 async def _refresh_user_card(callback: types.CallbackQuery, user_id: int):
     row = get_user_full(user_id)
     if row:
-        await callback.message.edit_text(
+        await _edit_quietly(
+            callback.message,
             _admin_user_card_text(row),
             parse_mode="HTML",
             reply_markup=_user_keyboard(row[0], row[3]),
@@ -4096,8 +4176,8 @@ async def refresh_user_card_callback(callback: types.CallbackQuery):
     except ValueError:
         await callback.answer("Xato.", show_alert=True)
         return
+    await _answer_quietly(callback, "🔄 Yangilandi")
     await _refresh_user_card(callback, user_id)
-    await callback.answer("🔄 Yangilandi")
 
 
 
@@ -4257,8 +4337,10 @@ async def user_block_callback(callback: types.CallbackQuery):
         await callback.answer("Topilmadi.", show_alert=True)
         return
     set_user_blocked(user_id, not bool(row[3]))
+    await _answer_quietly(
+        callback, "⛔ Bloklandi" if not row[3] else "✅ Blokdan chiqarildi"
+    )
     await _refresh_user_card(callback, user_id)
-    await callback.answer("⛔ Bloklandi" if not row[3] else "✅ Blokdan chiqarildi")
 
 
 # --- Admin: ro'yxatdan o'tish arizalari ---
