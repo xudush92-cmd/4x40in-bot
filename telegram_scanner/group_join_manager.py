@@ -1,9 +1,9 @@
-"""Isolated, background Telegram group search and join queue.
+"""Isolated, background Telegram group join queue.
 
 The normal scanner continues to use its existing Telegram clients and update
-handlers. This module only issues explicit search/join requests after a user
-confirms them. Private invite hashes stay in memory, are never logged or echoed,
-and are discarded when a job ends.
+handlers. This module only issues explicit join requests after a user confirms
+them. Private invite hashes stay in memory, are never logged or echoed, and are
+discarded when a job ends.
 """
 from __future__ import annotations
 
@@ -25,7 +25,6 @@ from telethon.errors import (
     UserAlreadyParticipantError,
 )
 from telethon.tl.functions.channels import JoinChannelRequest
-from telethon.tl.functions.contacts import SearchRequest
 from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
 from telethon.tl.types import (
     Channel,
@@ -53,9 +52,7 @@ from notifier import send_to_bot_api
 logger = logging.getLogger(__name__)
 
 MAX_JOIN_TARGETS = MAX_GROUP_JOIN_LINKS
-SEARCH_RESULT_LIMIT = 50
 JOIN_RPC_TIMEOUT_SECONDS = 30
-SEARCH_RPC_TIMEOUT_SECONDS = 20
 # Deliberately conservative spacing. Telegram may still impose a longer wait;
 # FloodWait/PeerFlood stops the job and is never bypassed or auto-retried.
 JOIN_GAP_SECONDS = 60
@@ -191,80 +188,6 @@ def _safe_targets(targets) -> list[dict[str, str]] | None:
         seen.add(target.key)
         cleaned.append(target.as_state())
     return cleaned or None
-
-
-async def search_public_groups(owner_id: int, query: str) -> dict:
-    """Search Telegram's public results by title/username; do not join anything."""
-    text = " ".join(str(query or "").split())
-    if not text:
-        return {"ok": False, "error": "empty_query"}
-    text = text[:100]
-    if _owner_job_busy(owner_id):
-        return {"ok": False, "error": "already_running"}
-    remaining = await _cooldown_remaining(owner_id)
-    if remaining is None:
-        return {"ok": False, "error": "cooldown_unavailable"}
-    if remaining:
-        return {"ok": False, "error": "flood_wait", "seconds": remaining}
-    client = _get_client(owner_id)
-    if not _client_connected(client):
-        return {"ok": False, "error": "session_offline"}
-    try:
-        response = await asyncio.wait_for(
-            client(SearchRequest(q=text, limit=SEARCH_RESULT_LIMIT)),
-            timeout=SEARCH_RPC_TIMEOUT_SECONDS,
-        )
-    except FloodWaitError as exc:
-        seconds = await _record_cooldown(
-            owner_id, int(getattr(exc, "seconds", 0) or 0)
-        )
-        return {"ok": False, "error": "flood_wait", "seconds": seconds}
-    except (UnauthorizedError, AuthKeyError, AuthKeyNotFound):
-        return {"ok": False, "error": "session_invalid"}
-    except asyncio.TimeoutError:
-        return {"ok": False, "error": "timeout"}
-    except Exception as exc:
-        if _is_session_error(exc):
-            return {"ok": False, "error": "session_invalid"}
-        # Do not log RPC text; it can include user-supplied search terms.
-        logger.warning("Guruh qidiruvi xato owner=%s type=%s", owner_id, type(exc).__name__)
-        return {"ok": False, "error": "search_failed"}
-
-    results = []
-    seen_chat_ids: set[int] = set()
-    for entity in getattr(response, "chats", ()) or ():
-        if not isinstance(entity, Channel) or not getattr(entity, "megagroup", False):
-            continue
-        username = getattr(entity, "username", None)
-        if not username:
-            usernames = getattr(entity, "usernames", None) or ()
-            username = next(
-                (getattr(item, "username", None) for item in usernames
-                 if getattr(item, "active", True) and getattr(item, "username", None)),
-                None,
-            )
-        if not username:
-            continue
-        parsed = parse_group_link_batch("@" + str(username), max_links=1)
-        if not parsed.targets:
-            continue
-        try:
-            chat_id = int(utils.get_peer_id(entity))
-        except Exception:
-            continue
-        if chat_id in seen_chat_ids:
-            continue
-        seen_chat_ids.add(chat_id)
-        target = parsed.targets[0]
-        results.append({
-            "chat_id": chat_id,
-            "title": str(getattr(entity, "title", "") or username)[:120],
-            "username": target.value,
-            "target": target.as_state(),
-        })
-        if len(results) >= SEARCH_RESULT_LIMIT:
-            break
-    return {"ok": True, "results": results}
 
 
 async def start_group_join_job(

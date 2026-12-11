@@ -1,4 +1,4 @@
-"""UI keyboard tests for the opt-in public group join flow."""
+"""UI keyboard tests for the opt-in link-based group join flow."""
 import os
 import unittest
 from types import SimpleNamespace
@@ -18,22 +18,19 @@ def buttons(markup):
 
 
 class GroupJoinUiTests(unittest.IsolatedAsyncioTestCase):
-    def test_new_add_menu_uses_name_search_and_link_join_not_manual_entry(self):
-        markup = bot._group_add_methods_keyboard()
+    def test_add_menu_uses_username_or_invite_link_only(self):
+        markup = bot._group_add_link_keyboard()
         callbacks = {button.callback_data for button in buttons(markup)}
-        self.assertIn("gpublic_search", callbacks)
         self.assertIn("gjoin:link", callbacks)
+        self.assertNotIn("gpublic_search", callbacks)
         self.assertNotIn("gmanual", callbacks)
 
-    def test_public_search_results_use_scoped_selection_tokens(self):
-        results = [
-            {"title": "Taxi Toshkent", "username": "taxi_toshkent"},
-            {"title": "Taxi Samarqand", "username": "taxi_samarkand"},
-        ]
-        markup = bot._public_group_results_keyboard(results, page=0, token="search7")
-        callbacks = [button.callback_data for button in buttons(markup)]
-        self.assertIn("gpub:search7:0", callbacks)
-        self.assertIn("gpub:search7:1", callbacks)
+    def test_account_dialog_picker_keeps_own_group_search_and_link_input(self):
+        markup = bot._dialogs_keyboard([(-1001234567890, "Taxi")], set())
+        callbacks = {button.callback_data for button in buttons(markup)}
+        self.assertIn("gsearch", callbacks)
+        self.assertIn("gjoin:link", callbacks)
+        self.assertNotIn("gpublic_search", callbacks)
 
     def test_join_and_monitor_are_separate_explicit_choices(self):
         with patch.object(bot, "count_user_groups", return_value=0):
