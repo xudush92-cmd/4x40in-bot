@@ -636,14 +636,22 @@ _handlers: dict[int, object] = {}
 
 
 class _PolledEvent:
-    """``get_messages()`` natijasini NewMessage eventi kabi ko'rsatadi.
+    """Push-share yoki polling xabarini NewMessage eventi kabi ko'rsatadi.
 
-    ``polled_by`` — xabarni olgan akkaunt (u egasidan farq qilishi mumkin).
+    ``polled_by`` — xabarni olgan akkaunt (u egasidan farq qilishi mumkin);
+    u diagnostikaga yozilmaydi va faqat shaxsiy sender ko'rinishini tanlaydi.
     """
 
-    def __init__(self, message, polled_by: int | None = None):
+    def __init__(
+        self, message, polled_by: int | None = None,
+        delivery_source: str = "fallback_poll",
+    ):
         self.message = message
         self.polled_by = polled_by
+        self.delivery_source = (
+            delivery_source if delivery_source in {"shared_push", "fallback_poll"}
+            else "fallback_poll"
+        )
 
     def __getattr__(self, name):
         return getattr(self.message, name)
@@ -733,6 +741,28 @@ def _request_membership_audit(owner_id: int) -> None:
     task.add_done_callback(_side_tasks.discard)
 
 
+def _group_filter_stop_reason(verdict) -> str:
+    """Filtr natijasini matn/kalitlarsiz kichik sabab kodiga aylantiradi."""
+    if getattr(verdict, "ok", False):
+        return "passed"
+    stage = getattr(verdict, "stage", "")
+    if stage == "system":
+        return "system_paused"
+    if stage == "tariff":
+        return "subscription_ineligible"
+    if stage == "scanner":
+        return "scanner_paused"
+    if stage == "group":
+        return "group_not_active"
+    if stage == "keywords":
+        if not getattr(verdict, "total_keywords", 1):
+            return "keywords_not_configured"
+        if getattr(verdict, "mode", "count") == "weight":
+            return "score_below_threshold"
+        return "match_count_below_required"
+    return "other_filter_stop"
+
+
 def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | None = None):
     # Bir xabar push, zaxira tekshiruv va tahrir orqali bir necha marta
     # kelishi mumkin; egasiga bildirishnoma esa faqat bir marta boradi.
@@ -790,21 +820,43 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
         is_private = bool(getattr(event, "is_private", False))
         initial_text = event.raw_text or ""
         message_id = getattr(event, "id", 0) or 0
+        message = getattr(event, "message", None)
         text_key = (chat_id, message_id)
         is_edit = isinstance(event, events.MessageEdited.Event)
+        if isinstance(event, _PolledEvent):
+            delivery_source = event.delivery_source
+        else:
+            delivery_source = "edit" if is_edit else "push"
+        if not is_private and chat_id is not None and chat_id < 0:
+            group_timing.message_received(
+                owner_id, chat_id, message_id, getattr(message, "date", None),
+                received_at, delivery_source,
+            )
         # O'z akkauntiga kelgan push (zaxira yoki boshqa akkaunt orqali emas).
         own_push = not is_edit and not isinstance(event, _PolledEvent)
         if own_push and (owner_id, chat_id, message_id) in _seen_messages:
             # Xabar boshqa akkaunt push'i yoki zaxira orqali allaqachon
             # ishlangan — kech kelgan o'z nusxasi qayta tekshirilmaydi.
             _note_own_push_after_share(owner_id, chat_id, message_id)
+            group_timing.stop(
+                owner_id, chat_id, message_id, source=delivery_source,
+                reason="late_own_push_after_shared",
+            )
             return
         if is_edit:
             # Ko'rinmas tahrir (reaksiya, ko'rishlar, havola ko'rinishi)
             # yoki matni o'zgarmagan tahrir qayta tekshirilmaydi.
             if getattr(getattr(event, "message", None), "edit_hide", False):
+                group_timing.stop(
+                    owner_id, chat_id, message_id, source=delivery_source,
+                    reason="hidden_edit",
+                )
                 return
             if seen_texts.get(text_key) == hash(initial_text):
+                group_timing.stop(
+                    owner_id, chat_id, message_id, source=delivery_source,
+                    reason="unchanged_edit",
+                )
                 return
         seen_texts.put(text_key, hash(initial_text))
         _note_event(owner_id, is_private, chat_id, "")
@@ -826,15 +878,15 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
         if chat_id in _poll_watchers:
             # Zaxira tekshiruv bu xabarni qayta ishlamasligi uchun.
             _seen_messages.add((owner_id, chat_id, message_id))
-            if own_push:
-                # Shu guruhni kuzatayotgan boshqa egalar xabarni o'z push'ini
-                # kutmasdan, shu zahoti oladi (filtrdan oldin — kechikmasin).
-                _share_push(chat_id, getattr(event, "message", None), message_id, owner_id)
+        if own_push:
+            # Share funksiyasi sinovdagi nofaol juftlikka ham xavfsiz
+            # "watcher_inactive" stop sababini qayd eta oladi; dispatch faqat
+            # _poll_watchers dagi ruxsatli egalar bilan cheklanadi.
+            _share_push(chat_id, message, message_id, owner_id)
         # Zaxira xabarni boshqa akkaunt olgan bo'lsa, uning shaxsiy
         # ko'rinishi (kontakt ismi, telefon) egaga o'tmaydi.
         foreign_view = getattr(event, "polled_by", owner_id) not in (None, owner_id)
         raw_text = initial_text
-        message = getattr(event, "message", None)
         trace = scan_delay_diagnostics.begin_trace(
             owner_id=owner_id,
             chat_id=chat_id,
@@ -845,26 +897,51 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
 
         async def _send_notification(text, markup=None):
             send_started = time.monotonic()
-            sent = await send_to_bot_api(text, markup, chat_id=owner_id)
+            before_send_ms = (send_started - handler_started) * 1000
+            group_timing.notification_attempt(
+                owner_id, chat_id, message_id, getattr(message, "date", None),
+                received_at, before_send_ms, source=delivery_source,
+            )
+            try:
+                sent = await send_to_bot_api(text, markup, chat_id=owner_id)
+            except Exception:
+                send_ms = (time.monotonic() - send_started) * 1000
+                scan_delay_diagnostics.record_notification(
+                    trace, success=False, duration_ms=send_ms,
+                )
+                group_timing.notification(
+                    owner_id, chat_id, message_id, getattr(message, "date", None),
+                    received_at, before_send_ms, send_ms, False,
+                    source=delivery_source, outcome="error",
+                )
+                scan_delay_diagnostics.record_match_notification(
+                    owner_id, message_date=getattr(message, "date", None),
+                    received_at=received_at, before_send_ms=before_send_ms,
+                    send_ms=send_ms, success=False,
+                )
+                raise
             send_ms = (time.monotonic() - send_started) * 1000
             scan_delay_diagnostics.record_notification(
                 trace, success=sent, duration_ms=send_ms,
             )
             group_timing.notification(
-                owner_id, chat_id, getattr(event, "id", 0) or 0,
-                getattr(message, "date", None), received_at,
-                (send_started - handler_started) * 1000, send_ms, sent,
+                owner_id, chat_id, message_id, getattr(message, "date", None),
+                received_at, before_send_ms, send_ms, sent,
+                source=delivery_source, outcome="accepted" if sent else "failed",
             )
             scan_delay_diagnostics.record_match_notification(
                 owner_id, message_date=getattr(message, "date", None),
-                received_at=received_at,
-                before_send_ms=(send_started - handler_started) * 1000,
+                received_at=received_at, before_send_ms=before_send_ms,
                 send_ms=send_ms, success=sent,
             )
             return sent
 
         is_sticker = _has_sticker(message)
         if not raw_text and not is_sticker:
+            group_timing.stop(
+                owner_id, chat_id, message_id, source=delivery_source,
+                reason="no_text_or_sticker",
+            )
             return
 
         chat = None
@@ -872,12 +949,19 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
         protection_unknown = False
         # Yozma xabarlar mavjud filtr zanjiridan o'tadi.
         filter_started = time.monotonic()
-        verdict = evaluate(
-            owner_id,
-            raw_text,
-            is_sticker=is_sticker,
-            chat_id=chat_id,
-        )
+        try:
+            verdict = evaluate(
+                owner_id,
+                raw_text,
+                is_sticker=is_sticker,
+                chat_id=chat_id,
+            )
+        except Exception:
+            group_timing.stop(
+                owner_id, chat_id, message_id, source=delivery_source,
+                reason="filter_error",
+            )
+            raise
         filter_ms = (time.monotonic() - filter_started) * 1000
         before_filter_ms = (filter_started - handler_started) * 1000
         scan_delay_diagnostics.record_evaluation(
@@ -885,9 +969,10 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
             handler_to_filter_ms=before_filter_ms,
         )
         group_timing.evaluation(
-            owner_id, chat_id, getattr(event, "id", 0) or 0,
-            getattr(message, "date", None), received_at, filter_ms,
-            before_filter_ms, verdict.ok, getattr(verdict, "stage", ""),
+            owner_id, chat_id, message_id, getattr(message, "date", None),
+            received_at, filter_ms, before_filter_ms, verdict.ok,
+            getattr(verdict, "stage", ""), source=delivery_source,
+            stop_reason=_group_filter_stop_reason(verdict),
         )
         if not verdict.ok:
             if protected or protection_unknown:
@@ -906,6 +991,10 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
         sender_user_id = peer.user_id if isinstance(peer, PeerUser) else None
         if sender_user_id and is_sender_blocked(owner_id, sender_user_id):
             logger.info("[SCAN] blocked-sender owner=%s", owner_id)
+            group_timing.stop(
+                owner_id, chat_id, message_id, source=delivery_source,
+                reason="blocked_sender",
+            )
             return
 
         if chat is None:
@@ -954,6 +1043,10 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
                         if peer is None and sender_user_id is None and isinstance(sender, User):
                             sender_user_id = sender.id
                             if is_sender_blocked(owner_id, sender_user_id):
+                                group_timing.stop(
+                                    owner_id, chat_id, message_id, source=delivery_source,
+                                    reason="blocked_sender",
+                                )
                                 return
                 except Exception:
                     logger.warning(
@@ -992,7 +1085,11 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
                     "text": "🚫 Shu odamni bloklash",
                     "callback_data": f"bsp:{sender_user_id}",
                 }])
-            if not _claim_notification(chat_id, getattr(event, "id", 0) or 0):
+            if not _claim_notification(chat_id, message_id):
+                group_timing.stop(
+                    owner_id, chat_id, message_id, source=delivery_source,
+                    reason="duplicate_notification",
+                )
                 return
             increment_user_counter(owner_id, "leads_found")
             set_user_last_found(owner_id)
@@ -1022,7 +1119,14 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
 
         # Update bilan kelgan yuboruvchi — tarmoq so'rovisiz va xabar
         # o'chirilgan bo'lsa ham saqlanib qoladi. Yo'q bo'lsagina so'raymiz.
-        sender = getattr(event, "sender", None) or await event.get_sender()
+        try:
+            sender = getattr(event, "sender", None) or await event.get_sender()
+        except Exception:
+            group_timing.stop(
+                owner_id, chat_id, message_id, source=delivery_source,
+                reason="sender_lookup_error",
+            )
+            raise
         if foreign_view:
             sender = _public_sender_view(sender)
         refreshed = await _owner_sender_refresh(owner_id, client, sender_user_id, sender)
@@ -1041,6 +1145,10 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
         if peer is None and sender_user_id is None and isinstance(sender, User):
             sender_user_id = sender.id
             if is_sender_blocked(owner_id, sender_user_id):
+                group_timing.stop(
+                    owner_id, chat_id, message_id, source=delivery_source,
+                    reason="blocked_sender",
+                )
                 return
 
         phone = find_phone_text(raw_text, sender if not foreign_view else None)
@@ -1073,7 +1181,11 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
         if sender_user_id and sender_user_id != owner_id:
             rows.append([{"text": "🚫 Shu odamni bloklash",
                           "callback_data": f"bsp:{sender_user_id}"}])
-        if not _claim_notification(chat_id, getattr(event, "id", 0) or 0):
+        if not _claim_notification(chat_id, message_id):
+            group_timing.stop(
+                owner_id, chat_id, message_id, source=delivery_source,
+                reason="duplicate_notification",
+            )
             return
         # Fikr-mulohaza statistikasi; vaznni faqat admin baholashi o'zgartiradi.
         review_id = save_lead_review(owner_id, verdict.matched)
@@ -1731,56 +1843,122 @@ _SHARE_PUSH_ENABLED = os.getenv("SCANNER_SHARE_PUSH", "1").strip() != "0"
 
 
 def _share_push(chat_id: int, message, message_id: int, source_owner: int) -> None:
-    """Bir akkauntga kelgan push'ni guruhning boshqa kuzatuvchilariga darhol beradi.
+    """Bir akkauntning push'ini faqat shu guruhning faol kuzatuvchilariga beradi.
 
-    Telegram bir guruh xabarini a'zolarga navbat bilan yetkazadi: kimgadir
-    darhol, kimgadir 5–60 s keyin. Birinchi kelgan nusxa hamma uchun
-    ishlatiladi — Telegram'ga qo'shimcha so'rov yuborilmaydi. Faqat
-    superguruhlar: ularda xabar ID si barcha a'zolar uchun bir xil.
-    Xavfsizlik zaxira tekshiruvdagidek: faqat guruhning a'zo egalariga
-    (status=ok), manba akkauntning shaxsiy ko'rinishi (kontakt ismi,
-    telefon) o'tmaydi (``foreign_view``).
+    Diagnostika esa faqat alohida allowlistdagi owner/chat juftliklarini
+    qayd etadi; manba egasi yoki xabar ma'lumoti boshqa egaga yozilmaydi.
     """
-    if not _SHARE_PUSH_ENABLED or message is None or not message_id:
+    active_watchers = set(_poll_watchers.get(chat_id, ()))
+    candidates = active_watchers | set(group_timing.owners_for_chat(chat_id))
+
+    def _skip(reason):
+        for owner_id in sorted(candidates):
+            if owner_id != source_owner:
+                group_timing.dispatch(
+                    owner_id, chat_id, message_id, source="shared_push",
+                    outcome="skipped", reason=reason,
+                )
+
+    if not _SHARE_PUSH_ENABLED:
+        _skip("share_disabled")
+        return
+    if message is None:
+        _skip("missing_message")
+        return
+    if not message_id:
+        _skip("missing_message_id")
         return
     if not _is_supergroup(chat_id):
+        _skip("non_supergroup")
         return
+
     now = time.monotonic()
-    for owner_id in sorted(_poll_watchers.get(chat_id, ())):
+    for owner_id in sorted(candidates):
         if owner_id == source_owner:
+            continue
+        if owner_id not in active_watchers:
+            group_timing.dispatch(
+                owner_id, chat_id, message_id, source="shared_push",
+                outcome="skipped", reason="watcher_inactive",
+            )
             continue
         handler = _handlers.get(owner_id)
         if handler is None or owner_id not in _clients:
+            group_timing.dispatch(
+                owner_id, chat_id, message_id, source="shared_push",
+                outcome="skipped", reason="client_unavailable",
+            )
             continue
         if _poll_no_access.get((owner_id, chat_id), 0) > now:
+            group_timing.dispatch(
+                owner_id, chat_id, message_id, source="shared_push",
+                outcome="skipped", reason="access_blocked",
+            )
             continue
         key = (owner_id, chat_id, message_id)
         if not _seen_messages.add(key):
+            group_timing.dispatch(
+                owner_id, chat_id, message_id, source="shared_push",
+                outcome="skipped", reason="duplicate",
+            )
             continue
         _shared_at.put(key, now)
         _measure_count("shared")
-        task = asyncio.create_task(handler(_PolledEvent(message, source_owner)))
+        group_timing.dispatch(
+            owner_id, chat_id, message_id, source="shared_push",
+            outcome="queued", reason="dispatch_queued",
+        )
+        task = asyncio.create_task(handler(_PolledEvent(
+            message, source_owner, delivery_source="shared_push",
+        )))
         _poll_dispatch_tasks.add(task)
         task.add_done_callback(_poll_dispatch_tasks.discard)
 
 
 def _dispatch_polled(chat_id: int, message, polled_by: int | None = None) -> None:
-    """Zaxira topgan xabarni push ko'rmagan har bir kuzatuvchiga beradi."""
+    """Zaxira topgan xabarni push ko'rmagan faol kuzatuvchilarga beradi."""
+    message_id = getattr(message, "id", 0) or 0
+    active_watchers = set(_poll_watchers.get(chat_id, ()))
+    candidates = active_watchers | set(group_timing.owners_for_chat(chat_id))
     now = time.monotonic()
-    for owner_id in sorted(_poll_watchers.get(chat_id, ())):
+    for owner_id in sorted(candidates):
+        if owner_id not in active_watchers:
+            group_timing.dispatch(
+                owner_id, chat_id, message_id, source="fallback_poll",
+                outcome="skipped", reason="watcher_inactive",
+            )
+            continue
         handler = _handlers.get(owner_id)
         if handler is None or owner_id not in _clients:
+            group_timing.dispatch(
+                owner_id, chat_id, message_id, source="fallback_poll",
+                outcome="skipped", reason="client_unavailable",
+            )
             continue
         if _poll_no_access.get((owner_id, chat_id), 0) > now:
+            group_timing.dispatch(
+                owner_id, chat_id, message_id, source="fallback_poll",
+                outcome="skipped", reason="access_blocked",
+            )
             continue
-        if not _seen_messages.add((owner_id, chat_id, message.id)):
+        if not _seen_messages.add((owner_id, chat_id, message_id)):
+            group_timing.dispatch(
+                owner_id, chat_id, message_id, source="fallback_poll",
+                outcome="skipped", reason="duplicate",
+            )
             continue
         _poll_stats["recovered"] += 1
         logger.info(
             "[POLL] push kelmagan xabar zaxiradan olindi owner=%s chat=%s msg=%s",
-            owner_id, chat_id, message.id,
+            owner_id, chat_id, message_id,
         )
-        task = asyncio.create_task(handler(_PolledEvent(message, polled_by)))
+        group_timing.dispatch(
+            owner_id, chat_id, message_id, source="fallback_poll",
+            outcome="queued", reason="dispatch_queued",
+        )
+        task = asyncio.create_task(handler(_PolledEvent(
+            message, polled_by, delivery_source="fallback_poll",
+        )))
         _poll_dispatch_tasks.add(task)
         task.add_done_callback(_poll_dispatch_tasks.discard)
 
@@ -2046,22 +2224,50 @@ async def _poll_worker(owner_id: int) -> None:
             await asyncio.sleep(rest)
 
 
+def _record_group_monitor_snapshots(watchers, online) -> None:
+    """Only allowlisted groups get a low-volume monitor/assignment heartbeat."""
+    now = time.monotonic()
+    for owner_id, chat_id in group_timing.targets:
+        client = _clients.get(owner_id)
+        connected = bool(client is not None and _client_connected(client))
+        update_loop = _session_health(client)[1] if client is not None else "unknown"
+        assignee = _poll_assignee.get(chat_id)
+        worker = _poll_workers.get(assignee) if assignee is not None else None
+        group_timing.monitor_snapshot(
+            owner_id, chat_id,
+            group_active=owner_id in watchers.get(chat_id, set()),
+            client_present=client is not None,
+            connected=connected,
+            update_loop=update_loop,
+            poll_enabled=_POLL_ENABLED,
+            poll_supported=_is_supergroup(chat_id),
+            poll_assigned=assignee is not None,
+            poll_assigned_to_owner=assignee == owner_id,
+            poll_worker_running=bool(worker is not None and not worker.done()),
+            poll_ready=bool(
+                _POLL_ENABLED and _is_supergroup(chat_id)
+                and assignee is not None and assignee in online
+            ),
+            access_blocked=_poll_no_access.get((owner_id, chat_id), 0) > now,
+        )
+
+
 async def _poll_supervisor() -> None:
     global _poll_plan, _poll_assignee, _poll_watchers
     if not _POLL_ENABLED:
         logger.info("[POLL] zaxira tekshiruv o'chirilgan (SCANNER_POLL_ENABLED=0)")
-        return
-    _load_poll_state()
-    if _POLL_FAST:
-        logger.info(
-            "[POLL] zaxira tekshiruv yoqildi (tez usul): oraliq>=%ss, akkaunt pauzasi>=%ss",
-            _POLL_FAST_INTERVAL, _POLL_GAP,
-        )
     else:
-        logger.info(
-            "[POLL] zaxira tekshiruv yoqildi (oddiy usul): guruh oralig'i>=%ss, akkaunt pauzasi=%ss",
-            _POLL_INTERVAL, _POLL_GAP,
-        )
+        _load_poll_state()
+        if _POLL_FAST:
+            logger.info(
+                "[POLL] zaxira tekshiruv yoqildi (tez usul): oraliq>=%ss, akkaunt pauzasi>=%ss",
+                _POLL_FAST_INTERVAL, _POLL_GAP,
+            )
+        else:
+            logger.info(
+                "[POLL] zaxira tekshiruv yoqildi (oddiy usul): guruh oralig'i>=%ss, akkaunt pauzasi=%ss",
+                _POLL_INTERVAL, _POLL_GAP,
+            )
     while True:
         try:
             now = time.monotonic()
@@ -2071,13 +2277,21 @@ async def _poll_supervisor() -> None:
                 and _poll_paused_until.get(uid, 0) <= now
             }
             watchers = get_active_chat_watchers()
-            _poll_plan, _poll_assignee = _build_poll_plan(watchers, online)
+            if _POLL_ENABLED:
+                _poll_plan, _poll_assignee = _build_poll_plan(watchers, online)
+            else:
+                # Poll faqat fallback RPCni o'chiradi. Watcher snapshot kerak
+                # bo'lib qoladi: alohida push va push-share yo'li ishlashi kerak.
+                _poll_plan = {uid: [] for uid in online}
+                _poll_assignee = {}
             _poll_watchers = watchers
-            for uid, chats in _poll_plan.items():
-                worker = _poll_workers.get(uid)
-                if chats and (worker is None or worker.done()):
-                    _poll_workers[uid] = asyncio.create_task(_poll_worker(uid))
-            _save_poll_state()
+            _record_group_monitor_snapshots(watchers, online)
+            if _POLL_ENABLED:
+                for uid, chats in _poll_plan.items():
+                    worker = _poll_workers.get(uid)
+                    if chats and (worker is None or worker.done()):
+                        _poll_workers[uid] = asyncio.create_task(_poll_worker(uid))
+                _save_poll_state()
             _maybe_log_measure()
         except Exception:
             logger.exception("[POLL] supervisor xato")

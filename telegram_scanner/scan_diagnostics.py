@@ -339,39 +339,236 @@ def _source_age_ms(message_date, received_at):
 
 
 class GroupTimingDiagnostics:
-    """Faqat tanlangan guruhlarda xabar mazmunisiz vaqt o'lchovi."""
+    """Qisqa allowlist sinovida maxfiy bo'lmagan, per-owner yo'l izlari."""
+
+    SOURCES = {"push", "shared_push", "fallback_poll", "edit", "other"}
+    FILTER_STAGES = {
+        "system", "tariff", "scanner", "group", "emoji", "keywords", "ok", "other",
+    }
+    FILTER_REASONS = {
+        "passed", "system_paused", "subscription_ineligible", "scanner_paused",
+        "group_not_active", "keywords_not_configured", "match_count_below_required",
+        "score_below_threshold", "other_filter_stop", "other",
+    }
+    DISPATCH_OUTCOMES = {"queued", "skipped"}
+    DISPATCH_REASONS = {
+        "dispatch_queued", "share_disabled", "missing_message", "missing_message_id",
+        "non_supergroup", "watcher_inactive", "client_unavailable", "access_blocked",
+        "duplicate", "poll_disabled", "poll_unassigned", "other",
+    }
+    STOP_REASONS = {
+        "late_own_push_after_shared", "hidden_edit", "unchanged_edit",
+        "no_text_or_sticker", "blocked_sender", "duplicate_notification",
+        "filter_error", "sender_lookup_error", "notification_build_error", "other",
+    }
+    BUTTON_ACTIONS = {"block_prompt", "block_confirm", "lead_feedback"}
+    BUTTON_OUTCOMES = {
+        "invalid_data", "forbidden_context", "confirmation_requested", "blocked",
+        "already_blocked", "review_missing", "not_owner", "vote_missing",
+        "already_voted", "accepted", "error",
+    }
+
     def __init__(self, directory: str | Path, targets, duration_seconds: float = 3600):
-        self.targets = frozenset(targets)
+        self.targets = frozenset((int(owner), int(chat)) for owner, chat in targets)
         self.deadline = time.monotonic() + max(0.0, min(float(duration_seconds), 7200.0))
-        self.writer = ScanDiagnostics(directory, namespace="group_trial", max_file_bytes=1024*1024, backup_count=4)
+        # Include instance identity so temporary/test writers cannot inherit a
+        # handler pointing at another diagnostics directory.
+        namespace = f"group_trial.{id(self):x}"
+        self.writer = ScanDiagnostics(
+            directory, namespace=namespace, max_file_bytes=1024 * 1024, backup_count=4,
+        )
+        self._monitor_state: dict[tuple[int, int], tuple[float, tuple]] = {}
 
     def enabled(self, owner_id: int, chat_id: int) -> bool:
-        return time.monotonic() < self.deadline and (owner_id, chat_id) in self.targets
+        try:
+            pair = (int(owner_id), int(chat_id))
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return time.monotonic() < self.deadline and pair in self.targets
 
-    def evaluation(self, owner_id, chat_id, message_id, message_date, received_at,
-                   filter_ms, before_filter_ms, matched, filter_stage):
+    def enabled_for_owner(self, owner_id: int) -> bool:
+        try:
+            owner_id = int(owner_id)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return time.monotonic() < self.deadline and any(
+            owner == owner_id for owner, _chat in self.targets
+        )
+
+    def owners_for_chat(self, chat_id: int) -> tuple[int, ...]:
+        try:
+            chat_id = int(chat_id)
+        except (TypeError, ValueError, OverflowError):
+            return ()
+        if time.monotonic() >= self.deadline:
+            return ()
+        return tuple(sorted(owner for owner, chat in self.targets if chat == chat_id))
+
+    @staticmethod
+    def _source(value) -> str:
+        return value if isinstance(value, str) and value in GroupTimingDiagnostics.SOURCES else "other"
+
+    @staticmethod
+    def _message_id(value) -> int | None:
+        try:
+            message_id = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return message_id if message_id > 0 else None
+
+    def message_received(self, owner_id, chat_id, message_id, message_date, received_at,
+                         source):
         if not self.enabled(owner_id, chat_id):
             return
-        source_ms = _source_age_ms(message_date, received_at)
-        # Hech qachon verdict.detail, xabar matni yoki yuboruvchi yozilmaydi.
-        stage = filter_stage if filter_stage in {"system", "tariff", "scanner", "group", "emoji", "keywords", "ok"} else "other"
+        message_id = self._message_id(message_id)
+        if message_id is None:
+            return
         self.writer._write(owner_id, {
-            "stage": "group_evaluation", "chat_id": chat_id, "message_id": message_id,
-            "received_at_utc": _utc_iso(received_at), "source_to_receive_ms": source_ms,
+            "stage": "group_message_received", "chat_id": int(chat_id),
+            "message_id": message_id, "source": self._source(source),
+            "source_to_receive_ms": _source_age_ms(message_date, received_at),
+        })
+
+    def dispatch(self, owner_id, chat_id, message_id, *, source, outcome, reason):
+        """Push-share yoki fallback-poll tarqatish qarori; boshqa egalar yashiriladi."""
+        if not self.enabled(owner_id, chat_id):
+            return
+        message_id = self._message_id(message_id)
+        if message_id is None:
+            return
+        outcome = outcome if isinstance(outcome, str) and outcome in self.DISPATCH_OUTCOMES else "skipped"
+        reason = reason if isinstance(reason, str) and reason in self.DISPATCH_REASONS else "other"
+        self.writer._write(owner_id, {
+            "stage": "group_dispatch", "chat_id": int(chat_id),
+            "message_id": message_id, "source": self._source(source),
+            "outcome": outcome, "reason": reason,
+        })
+
+    def stop(self, owner_id, chat_id, message_id, *, source, reason):
+        if not self.enabled(owner_id, chat_id):
+            return
+        message_id = self._message_id(message_id)
+        if message_id is None:
+            return
+        reason = reason if isinstance(reason, str) and reason in self.STOP_REASONS else "other"
+        self.writer._write(owner_id, {
+            "stage": "group_stop", "chat_id": int(chat_id),
+            "message_id": message_id, "source": self._source(source),
+            "reason": reason,
+        })
+
+    def evaluation(self, owner_id, chat_id, message_id, message_date, received_at,
+                   filter_ms, before_filter_ms, matched, filter_stage, *,
+                   source="push", stop_reason=None):
+        if not self.enabled(owner_id, chat_id):
+            return
+        message_id = self._message_id(message_id)
+        if message_id is None:
+            return
+        # Hech qachon verdict.detail, xabar matni, kalitlar yoki yuboruvchi yozilmaydi.
+        stage = filter_stage if isinstance(filter_stage, str) and filter_stage in self.FILTER_STAGES else "other"
+        default_reason = "passed" if matched else {
+            "system": "system_paused", "tariff": "subscription_ineligible",
+            "scanner": "scanner_paused", "group": "group_not_active",
+            "keywords": "other_filter_stop",
+        }.get(stage, "other_filter_stop")
+        reason = (
+            stop_reason
+            if isinstance(stop_reason, str) and stop_reason in self.FILTER_REASONS
+            else default_reason
+        )
+        self.writer._write(owner_id, {
+            "stage": "group_evaluation", "chat_id": int(chat_id),
+            "message_id": message_id, "source": self._source(source),
+            "received_at_utc": _utc_iso(received_at),
+            "source_to_receive_ms": _source_age_ms(message_date, received_at),
             "before_filter_ms": round(max(0.0, before_filter_ms), 1),
             "filter_ms": round(max(0.0, filter_ms), 1),
             "matched": bool(matched), "filter_stage": stage,
+            "stop_reason": reason,
+        })
+
+    def notification_attempt(self, owner_id, chat_id, message_id, message_date,
+                             received_at, before_send_ms, *, source):
+        """Bot API so'rovi boshlanishini alohida qayd etadi (javob keyin kelishi mumkin)."""
+        if not self.enabled(owner_id, chat_id):
+            return
+        message_id = self._message_id(message_id)
+        if message_id is None:
+            return
+        self.writer._write(owner_id, {
+            "stage": "group_notification_attempt", "chat_id": int(chat_id),
+            "message_id": message_id, "source": self._source(source),
+            "source_to_receive_ms": _source_age_ms(message_date, received_at),
+            "before_send_ms": round(max(0.0, before_send_ms), 1),
         })
 
     def notification(self, owner_id, chat_id, message_id, message_date, received_at,
-                     before_send_ms, send_ms, success):
+                     before_send_ms, send_ms, success, *, source="push", outcome=None):
         if not self.enabled(owner_id, chat_id):
             return
+        message_id = self._message_id(message_id)
+        if message_id is None:
+            return
+        outcome = (
+            outcome
+            if isinstance(outcome, str) and outcome in {"accepted", "failed", "error"}
+            else ("accepted" if success else "failed")
+        )
         self.writer._write(owner_id, {
-            "stage": "group_notification", "chat_id": chat_id, "message_id": message_id,
+            "stage": "group_notification", "chat_id": int(chat_id),
+            "message_id": message_id, "source": self._source(source),
             "source_to_receive_ms": _source_age_ms(message_date, received_at),
             "before_send_ms": round(max(0.0, before_send_ms), 1),
-            "send_ms": round(max(0.0, send_ms), 1), "success": bool(success),
+            "send_ms": round(max(0.0, send_ms), 1),
+            "success": bool(success), "outcome": outcome,
+        })
+
+    def monitor_snapshot(self, owner_id, chat_id, *, group_active, client_present,
+                         connected, update_loop, poll_enabled, poll_supported,
+                         poll_assigned, poll_assigned_to_owner, poll_worker_running,
+                         poll_ready, access_blocked):
+        """Group/akkaunt kuzatuv holatini o'zgarishda yoki daqiqada bir yozadi."""
+        if not self.enabled(owner_id, chat_id):
+            return
+        update_loop = (
+            update_loop
+            if isinstance(update_loop, str) and update_loop in {"running", "stopped", "unknown"}
+            else "unknown"
+        )
+        state = (
+            bool(group_active), bool(client_present), bool(connected), update_loop,
+            bool(poll_enabled), bool(poll_supported), bool(poll_assigned),
+            bool(poll_assigned_to_owner), bool(poll_worker_running),
+            bool(poll_ready), bool(access_blocked),
+        )
+        key = (int(owner_id), int(chat_id))
+        now = time.monotonic()
+        previous = self._monitor_state.get(key)
+        if previous and previous[1] == state and now - previous[0] < 60:
+            return
+        self._monitor_state[key] = (now, state)
+        self.writer._write(owner_id, {
+            "stage": "group_monitor", "chat_id": int(chat_id),
+            "group_active": state[0], "client_present": state[1],
+            "connected": state[2], "update_loop": state[3],
+            "poll_enabled": state[4], "poll_supported": state[5],
+            "poll_assigned": state[6], "poll_assigned_to_owner": state[7],
+            "poll_worker_running": state[8], "poll_ready": state[9],
+            "access_blocked": state[10],
+        })
+
+    def button_action(self, owner_id, *, action, outcome):
+        """Notificationdan kelgan tegishli callback oilalari; payload saqlanmaydi."""
+        if not self.enabled_for_owner(owner_id):
+            return
+        if (
+            not isinstance(action, str) or action not in self.BUTTON_ACTIONS
+            or not isinstance(outcome, str) or outcome not in self.BUTTON_OUTCOMES
+        ):
+            return
+        self.writer._write(owner_id, {
+            "stage": "button_action", "action": action, "outcome": outcome,
         })
 
 
