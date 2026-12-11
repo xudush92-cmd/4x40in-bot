@@ -145,7 +145,7 @@ yoki guruh ulanishi bilan bog'liq bo'lishi mumkin — filtr bilan emas.
   havolasini tekshirib bo'lmaydi»).
 - Faqat **guruh** va **superguruh** qabul qilinadi; kanal va shaxsiy chat
   rad etiladi.
-- Limit: bir foydalanuvchiga **100 ta guruh**.
+- Limit: bir foydalanuvchiga **200 ta guruh**.
 - Guruhni o'chirish = ro'yxatdan chiqarish (akkauntdan chiqmaydi).
 
 ### 5.3 Kalit so'zlar (faqat admin)
@@ -544,7 +544,7 @@ Bular — boshqa AI modelidan fikr so'rash uchun asosiy ro'yxat.
 9. **Tarixiy xabarlar** skanerlanmaydi (ataylab — faqat jonli oqim), lekin
    yangi guruh qo'shilganda o'tgan 1 soatdagi xabarlar ham ko'rilmaydi.
 10. **Bitta jarayon** — barcha sessiyalar bitta `asyncio` loopda. 100+
-    foydalanuvchi × 100 guruh = 10 000 chat, bitta SQLite fayli va bitta
+    foydalanuvchi × 200 guruh = 20 000 chat, bitta SQLite fayli va bitta
     Telegram ulanish limitlari (flood, `get_dialogs`) muammo bo'lishi
     mumkin.
 11. **`get_dialogs(limit=None)`** guruh tekshirishda har bir foydalanuvchi
@@ -612,7 +612,7 @@ Quyidagi savollarni **aynan shu tartibda** berish tavsiya etiladi.
 ### Skanerlash qamrovi
 9. Rasm-caption, ovozli xabar (transkript), tahrirlangan xabar, reply va
    forward matnlarini qamrab olishning **eng arzon** yo'li qanday?
-10. 100+ foydalanuvchi × 100 guruh shkalasida Telethon'ning bitta jarayonli
+10. 100+ foydalanuvchi × 200 guruh shkalasida Telethon'ning bitta jarayonli
     modeli yetadimi, yoki worker/process bo'linishi kerakmi? Telegram
     flood limitlariga qanday sig'ish kerak?
 11. Yangi guruh qo'shilganda **oxirgi N xabar**ni bir martalik skanerlash
@@ -648,7 +648,7 @@ Quyidagi savollarni **aynan shu tartibda** berish tavsiya etiladi.
 | Sessiya | Telethon 1.34.0, `StringSession`, Fernet-shifrlangan |
 | Baza | SQLite, bitta fayl `scanner.db` |
 | Sync loop | har **60 soniya** |
-| Guruh limiti | **100** / foydalanuvchi |
+| Guruh limiti | **200** / foydalanuvchi |
 | Xabar sharti standart | **2** (tavsiya: 1 — yuqoridagi ro'yxat uchun) |
 | Kalitlar soni | cheklanmagan (5000 kalitda ≈ 2 ms/xabar) |
 | Ro'yxat sahifasi | 20 ta so'z |

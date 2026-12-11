@@ -43,18 +43,18 @@ class AdminUserCardTests(unittest.IsolatedAsyncioTestCase):
         with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7]:
             return bot._admin_user_card_text(row)
 
-    def test_card_stays_under_telegram_limit_with_100_groups_and_untrusted_fields(self):
+    def test_card_stays_under_telegram_limit_with_200_groups_and_untrusted_fields(self):
         groups = [group_row(i, title=('&<>😀' * 100), status='error',
                             error=('secret-invite-' * 100),
                             input_value='https://t.me/+private-invite')
-                  for i in range(1, 101)]
+                  for i in range(1, 201)]
         row = user_row(
             **{'6': '&<>' * 10000, '7': '&<>' * 10000,
                '2': '&<>' * 1000, '11': '&<>' * 1000}
         )
         text = self._card(row, groups)
         self.assertLess(len(text.encode('utf-16-le')) // 2, 4096)
-        self.assertIn('Guruhlari: 100 ta', text)
+        self.assertIn('Guruhlari: 200 ta', text)
         self.assertIn('pastdagi «👥 Guruhlar» tugmasidan', text)
         self.assertNotIn('Guruh 1', text)
         self.assertNotIn('private-invite', text)
@@ -63,7 +63,7 @@ class AdminUserCardTests(unittest.IsolatedAsyncioTestCase):
     def test_group_page_paginates_all_names_and_hides_private_input_values(self):
         groups = [group_row(i, title=f'Yopiq guruh {i}',
                             input_value='https://t.me/+private-invite')
-                  for i in range(1, 101)]
+                  for i in range(1, 201)]
         row = user_row()
         with patch.object(bot, 'get_user_full', return_value=row), \
              patch.object(bot, 'get_user_groups', return_value=groups):
@@ -74,8 +74,8 @@ class AdminUserCardTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Yopiq guruh 6', first)
         self.assertNotIn('Yopiq guruh 7', first)
         self.assertIn('Yopiq guruh 7', second)
-        self.assertIn('Yopiq guruh 100', final)
-        self.assertIn('Sahifa: 17/17', final)
+        self.assertIn('Yopiq guruh 200', final)
+        self.assertIn('Sahifa: 34/34', final)
         self.assertNotIn('private-invite', first)
         self.assertLess(len(first.encode('utf-16-le')) // 2, 4096)
         callbacks = [button.callback_data for line in first_kb.inline_keyboard for button in line]

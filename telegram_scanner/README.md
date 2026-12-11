@@ -98,7 +98,7 @@ to'xtab qolmasligi uchun Always On / Reserved VM kerak bo'lishi mumkin.
   shifrlangan `pending` holatda → admin ✅/❌ tasdig'i. Tasdiqda
   sessiya qayta tekshirilib aktiv bo'ladi.
 - **Har kimniki alohida**: har foydalanuvchi o'z sessiyasi bilan
-  ishlaydi, o'z guruhlarini qo'shadi (maks. **100 ta**), o'chiradi,
+  ishlaydi, o'z guruhlarini qo'shadi (maks. **200 ta**), o'chiradi,
   menyuda bitta UMUMIY ⏸Stop/▶️Start tugmasi bor. Xabar FAQAT o'sha
   guruh egasiga boradi.
 - **Admin menyusi** (6 qator): 🔑 Kalit so'zlar · 🔔 Xabar sharti ·
