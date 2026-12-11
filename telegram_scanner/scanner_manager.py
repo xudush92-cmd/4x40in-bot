@@ -175,6 +175,12 @@ def online_user_ids() -> list[int]:
     return [uid for uid, client in _clients.items() if client.is_connected()]
 
 
+def get_user_client(user_id: int):
+    """Bog'langan akkaunt clientini qaytaradi; ichki registrni ochmaydi."""
+    client = _clients.get(user_id)
+    return client if _client_connected(client) else None
+
+
 def _is_active_member(entity) -> bool:
     """Akkaunt shu guruhning haqiqiy a'zosimi (dialogdagi entity bo'yicha).
 
