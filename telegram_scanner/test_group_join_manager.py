@@ -1,4 +1,4 @@
-"""Mock-based tests for Telegram group search/join jobs; no live calls."""
+"""Mock-based tests for Telegram group join jobs; no live calls."""
 import asyncio
 import tempfile
 import unittest
@@ -15,10 +15,9 @@ import group_join_manager as manager
 
 
 class FakeClient:
-    def __init__(self, chats=None, invite_response=None):
+    def __init__(self, invite_response=None):
         self.connected = True
         self.dialogs = []
-        self.search_response = SimpleNamespace(chats=chats or [])
         self.invite_response = invite_response
         self.calls = []
         self.get_entity = AsyncMock()
@@ -33,76 +32,7 @@ class FakeClient:
         self.calls.append(request)
         if self.invite_response is not None:
             return self.invite_response
-        return self.search_response
-
-
-class GroupSearchTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        self.client = FakeClient()
-        cooldown_patch = patch.object(manager, "_cooldown_remaining", new=AsyncMock(return_value=0))
-        record_patch = patch.object(manager, "_record_cooldown", new=AsyncMock(side_effect=lambda _owner, seconds: max(1, int(seconds or 0))))
-        cooldown_patch.start()
-        record_patch.start()
-        self.addCleanup(cooldown_patch.stop)
-        self.addCleanup(record_patch.stop)
-
-    async def test_search_returns_only_public_megagroups_and_deduplicates_chat_id(self):
-        group = Channel(
-            id=101, title="Taxi Toshkent", photo=ChatPhotoEmpty(), date=None,
-            megagroup=True, access_hash=1, username="taxi_toshkent",
-        )
-        broadcast = Channel(
-            id=202, title="News", photo=ChatPhotoEmpty(), date=None,
-            megagroup=False, broadcast=True, access_hash=2, username="news_group",
-        )
-        no_username = Channel(
-            id=303, title="Private", photo=ChatPhotoEmpty(), date=None,
-            megagroup=True, access_hash=3,
-        )
-        self.client.search_response = SimpleNamespace(chats=[group, group, broadcast, no_username])
-        with patch.object(manager, "_get_client", return_value=self.client):
-            result = await manager.search_public_groups(42, "Taxi Toshkent")
-        self.assertTrue(result["ok"])
-        self.assertEqual(len(result["results"]), 1)
-        self.assertEqual(result["results"][0]["title"], "Taxi Toshkent")
-        self.assertEqual(result["results"][0]["username"], "taxi_toshkent")
-
-    async def test_search_honors_saved_flood_wait_without_rpc(self):
-        with (
-            patch.object(manager, "_get_client", return_value=self.client),
-            patch.object(manager, "_cooldown_remaining", new=AsyncMock(return_value=33)),
-        ):
-            result = await manager.search_public_groups(42, "test group")
-        self.assertEqual(result, {"ok": False, "error": "flood_wait", "seconds": 33})
-        self.assertEqual(self.client.calls, [])
-
-    async def test_search_returns_flood_wait_without_retry(self):
-        class FloodClient(FakeClient):
-            async def __call__(self, request):
-                self.calls.append(request)
-                raise FloodWaitError(request=request, capture=41)
-        client = FloodClient()
-        with patch.object(manager, "_get_client", return_value=client):
-            result = await manager.search_public_groups(42, "test group")
-        self.assertEqual(result, {"ok": False, "error": "flood_wait", "seconds": 41})
-        self.assertEqual(len(client.calls), 1)
-
-    async def test_search_does_not_overlap_an_active_join_job(self):
-        owner_id = 42001
-        job = manager.GroupJoinJob(
-            owner_id=owner_id,
-            targets=[{"kind": "username", "value": "target_group"}],
-            add_to_monitoring=False,
-            total_count=1,
-        )
-        manager._jobs[owner_id] = job
-        try:
-            with patch.object(manager, "_get_client", return_value=self.client):
-                result = await manager.search_public_groups(owner_id, "test group")
-        finally:
-            manager._jobs.pop(owner_id, None)
-        self.assertEqual(result, {"ok": False, "error": "already_running"})
-        self.assertEqual(self.client.calls, [])
+        return SimpleNamespace()
 
 
 class GroupJoinWorkerTests(unittest.IsolatedAsyncioTestCase):

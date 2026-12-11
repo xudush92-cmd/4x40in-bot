@@ -182,7 +182,6 @@ class SetCount(StatesGroup):
 class AddGroup(StatesGroup):
     waiting_group = State()  # eski qo'lda kiritish uchun moslik holati
     searching_dialogs = State()  # akkaunt dialoglaridan guruh qidirilmoqda
-    searching_public_groups = State()  # Telegram qidiruvidan ochiq guruh topish
     waiting_join_links = State()  # username/taklif havolalari navbati
 
 
@@ -3491,22 +3490,18 @@ async def admin_list_groups(message: types.Message, state: FSMContext):
 GROUP_PICKER_TEXT = (
     "➕ <b>Guruh qo'shish</b>\n\n"
     "Akkauntingiz a'zo bo'lgan guruhni tanlasangiz, u bot kuzatuviga qo'shiladi. "
-    "Nom bo'yicha Telegram'dan yangi ochiq guruh qidirish va akkauntni unga "
-    "qo'shish alohida amal. Kuzatuvga qo'shish faqat roziligingiz bilan bo'ladi."
+    "Yangi guruhga qo'shilish uchun username yoki taklif havolasini yuboring. "
+    "Kuzatuvga qo'shish faqat roziligingiz bilan bo'ladi."
 )
 DIALOGS_PAGE_SIZE = 15
 DIALOGS_CACHE_KEY = "dialog_picker_dialogs"
 DIALOGS_SEARCH_KEY = "dialog_picker_search"
 DIALOGS_PAGE_KEY = "dialog_picker_page"
-PUBLIC_SEARCH_RESULTS_KEY = "group_public_search_results"
-PUBLIC_SEARCH_PAGE_KEY = "group_public_search_page"
-PUBLIC_SEARCH_TOKEN_KEY = "group_public_search_token"
 PENDING_JOIN_TARGETS_KEY = "group_join_pending_targets"
 PENDING_JOIN_LABEL_KEY = "group_join_pending_label"
 PENDING_JOIN_TOKEN_KEY = "group_join_pending_token"
 PENDING_JOIN_CREATED_AT_KEY = "group_join_pending_created_at"
 PENDING_JOIN_TTL_SECONDS = 10 * 60
-PUBLIC_GROUP_PAGE_SIZE = 8
 _pending_join_expiry_tasks: set[asyncio.Task] = set()
 
 GROUP_MANUAL_TEXT = (
@@ -3519,12 +3514,8 @@ GROUP_MANUAL_TEXT = (
 )
 
 
-def _group_add_methods_keyboard() -> InlineKeyboardMarkup:
+def _group_add_link_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text="🌐 Telegram'dan nom bo'yicha qidirish",
-            callback_data="gpublic_search",
-        )],
         [InlineKeyboardButton(
             text="🔗 Username/taklif havolasi orqali qo'shilish",
             callback_data="gjoin:link",
@@ -3553,7 +3544,7 @@ async def _show_account_groups(
         logger.exception("Dialoglar ro'yxati")
         dialogs = None
 
-    fallback_markup = _group_add_methods_keyboard()
+    fallback_markup = _group_add_link_keyboard()
     if dialogs is None:
         # Dialog so'rovi sessiya bekor qilinganini endigina aniqlagan bo'lishi
         # mumkin; eski klaviatura o'rniga qayta ulash menyusini ko'rsatamiz.
@@ -3566,7 +3557,7 @@ async def _show_account_groups(
             await message.answer(
                 "⚠️ Mavjud guruhlar ro'yxati hozir olinmadi.\n"
                 "Sessiya va internetni tekshirib, qayta urinib ko'ring. "
-                "Yangi ochiq guruhni qidirish yoki taklif havolasidan foydalanish mumkin.",
+                "Yangi guruh uchun username yoki taklif havolasini kiriting.",
                 reply_markup=fallback_markup,
             )
         return
@@ -3638,9 +3629,6 @@ def _dialogs_keyboard(
             text="📃 Barchasi", callback_data="gshowall"
         ))
     rows.append(controls)
-    rows.append([InlineKeyboardButton(
-        text="🌐 Telegram'dan nom bo'yicha qidirish", callback_data="gpublic_search"
-    )])
     rows.append([InlineKeyboardButton(
         text="🔗 Username/taklif havolasi orqali qo'shilish", callback_data="gjoin:link"
     )])
@@ -3749,8 +3737,7 @@ async def dialog_picker_search_callback(
     await state.set_state(AddGroup.searching_dialogs)
     await callback.answer()
     await callback.message.answer(
-        "🔎 Ulangan akkaunt allaqachon a'zo bo'lgan guruhlar orasidan qidirish uchun nomini yuboring.\n"
-        "Ochiq yangi guruh qidiruvi uchun 🌐 Telegram'dan nom bo'yicha qidirish tugmasi.\n"
+        "🔎 Ulangan akkaunt a'zo bo'lgan guruhlar orasidan nom yoki ID qismini yozib qidiring.\n"
         "Bekor qilish: /cancel",
         reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[[_close_button()]]
@@ -3769,71 +3756,6 @@ async def search_account_dialogs(message: types.Message, state: FSMContext):
     await _render_account_groups(
         message, message.from_user.id, state, page=0, query=query
     )
-
-
-def _public_group_results_keyboard(results: list[dict], page: int = 0, token: str = ""):
-    pages = max(1, (len(results) + PUBLIC_GROUP_PAGE_SIZE - 1) // PUBLIC_GROUP_PAGE_SIZE)
-    page = min(max(0, page), pages - 1)
-    rows = []
-    start = page * PUBLIC_GROUP_PAGE_SIZE
-    for index, item in enumerate(
-        results[start:start + PUBLIC_GROUP_PAGE_SIZE], start=start
-    ):
-        label = f"{_short_text(item.get('title') or 'Guruh', 26)} · @{item.get('username', '')}"
-        rows.append([InlineKeyboardButton(
-            text=label[:64], callback_data=f"gpub:{token}:{index}"
-        )])
-    if pages > 1:
-        nav = []
-        if page > 0:
-            nav.append(InlineKeyboardButton(
-                text="⬅️ Oldingi", callback_data=f"gpubp:{token}:{page - 1}"
-            ))
-        nav.append(InlineKeyboardButton(
-            text=f"{page + 1}/{pages}", callback_data=f"gpubp:{token}:{page}"
-        ))
-        if page + 1 < pages:
-            nav.append(InlineKeyboardButton(
-                text="Keyingi ➡️", callback_data=f"gpubp:{token}:{page + 1}"
-            ))
-        rows.append(nav)
-    rows.extend([
-        [InlineKeyboardButton(text="🔎 Yana qidirish", callback_data="gpublic_search")],
-        [InlineKeyboardButton(text="🔗 Havola orqali qo'shilish", callback_data="gjoin:link")],
-        [_close_button()],
-    ])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-async def _render_public_group_results(target, state: FSMContext, page: int = 0, edit=False):
-    data = await state.get_data()
-    results = data.get(PUBLIC_SEARCH_RESULTS_KEY) or []
-    token = str(data.get(PUBLIC_SEARCH_TOKEN_KEY) or "")
-    page = min(
-        max(0, page),
-        max(0, (len(results) - 1) // PUBLIC_GROUP_PAGE_SIZE),
-    )
-    await state.update_data(**{PUBLIC_SEARCH_PAGE_KEY: page})
-    if not results:
-        text = "🔎 Ochiq guruh qidiruvi natijasi yo'q. Username yoki taklif havolasi bilan urinib ko'ring."
-        markup = _group_add_methods_keyboard()
-    else:
-        pages = max(1, (len(results) + PUBLIC_GROUP_PAGE_SIZE - 1) // PUBLIC_GROUP_PAGE_SIZE)
-        text = (
-            "🌐 <b>Telegram'dan topilgan ochiq guruhlar</b>\n\n"
-            "Guruhni tanlasangiz, avval ulangan akkaunt bilan qo'shilish navbati boshlanadi. "
-            "Kuzatuvga qo'shish alohida rozilik so'raydi.\n\n"
-            f"Natija: {len(results)} ta · Sahifa: {page + 1}/{pages}"
-        )
-        markup = _public_group_results_keyboard(results, page, token)
-    if edit:
-        try:
-            await target.edit_text(text, parse_mode="HTML", reply_markup=markup)
-        except TelegramBadRequest as exc:
-            if "message is not modified" not in str(exc).lower():
-                raise
-    else:
-        await target.answer(text, parse_mode="HTML", reply_markup=markup)
 
 
 def _pending_join_is_fresh(created_at, *, now: float | None = None) -> bool:
@@ -3903,151 +3825,6 @@ def _join_start_error(error: str) -> str:
     }.get(error, "Guruh qo'shilish navbatini boshlash imkoni bo'lmadi.")
 
 
-@dp.callback_query(F.data == "gpublic_search")
-async def public_group_search_callback(callback: types.CallbackQuery, state: FSMContext):
-    uid = callback.from_user.id
-    if not callback.message or callback.message.chat.type != "private" or callback.message.chat.id != uid:
-        await callback.answer("Bu amalni shaxsiy chatda bajaring.", show_alert=True)
-        return
-    if not user_connected(uid):
-        await callback.answer("Avval Telegram akkauntini ulang.", show_alert=True)
-        return
-    await state.set_state(AddGroup.searching_public_groups)
-    await state.update_data(**{
-        PUBLIC_SEARCH_RESULTS_KEY: [],
-        PUBLIC_SEARCH_TOKEN_KEY: "",
-        PENDING_JOIN_TARGETS_KEY: None,
-        PENDING_JOIN_LABEL_KEY: None,
-        PENDING_JOIN_TOKEN_KEY: None,
-        PENDING_JOIN_CREATED_AT_KEY: None,
-    })
-    await callback.answer()
-    await callback.message.answer(
-        "🌐 Ochiq guruh nomi yoki @username'ning bir qismini yuboring.\n"
-        "Telegram qidiruvi faqat ochiq natijalarni ko'rsatadi; yopiq guruh uchun taklif havolasi kerak.\n"
-        "Bekor qilish: /cancel",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[_close_button()]]),
-    )
-
-
-@dp.message(StateFilter(AddGroup.searching_public_groups), F.text)
-async def search_public_groups_message(message: types.Message, state: FSMContext):
-    query = (message.text or "").strip()
-    if query.lower() in {"/cancel", "bekor"}:
-        await state.clear()
-        await message.answer("Qidiruv bekor qilindi.", reply_markup=menu_for(message.from_user.id))
-        return
-    token = secrets.token_urlsafe(5)
-    await state.update_data(**{
-        PUBLIC_SEARCH_RESULTS_KEY: [],
-        PUBLIC_SEARCH_TOKEN_KEY: token,
-    })
-    import group_join_manager
-
-    result = await group_join_manager.search_public_groups(message.from_user.id, query)
-    await state.set_state(None)
-    if not result.get("ok"):
-        error = result.get("error", "search_failed")
-        messages = {
-            "empty_query": "Qidiruv uchun guruh nomini yozing.",
-            "session_offline": "Akkaunt sessiyasi faol emas. Avval akkauntni ulang.",
-            "session_invalid": "Telegram sessiyasi yaroqsiz. Qayta login qiling.",
-            "already_running": "Guruh qo'shilish navbati faol. Qidirishdan oldin uning tugashini kuting yoki bekor qiling.",
-            "cooldown_unavailable": "Kutish holatini tekshirib bo'lmadi. Xavfsizlik uchun Telegram qidiruvi bajarilmadi.",
-            "timeout": "Qidiruv vaqti tugadi. Keyinroq qayta urinib ko'ring.",
-            "search_failed": "Telegram qidiruvida xato bo'ldi. Keyinroq urinib ko'ring.",
-        }
-        if error == "flood_wait":
-            seconds = max(0, int(result.get("seconds", 0) or 0))
-            text = f"Telegram qidiruv uchun {seconds} soniya kutishni so'radi. Avtomatik qayta urinish bo'lmadi."
-        else:
-            text = messages.get(error, messages["search_failed"])
-        await message.answer(text, reply_markup=_group_add_methods_keyboard())
-        return
-    results = result.get("results", [])
-    await state.update_data(**{
-        PUBLIC_SEARCH_RESULTS_KEY: results,
-        PUBLIC_SEARCH_PAGE_KEY: 0,
-        PUBLIC_SEARCH_TOKEN_KEY: token,
-    })
-    if not results:
-        await message.answer(
-            "Mos ochiq guruh topilmadi. Boshqa so'z yoki @username bilan urinib ko'ring.\n"
-            "Yopiq guruhga faqat taklif havolasi orqali qo'shilish mumkin.",
-            reply_markup=_group_add_methods_keyboard(),
-        )
-        return
-    await _render_public_group_results(message, state, page=0)
-
-
-@dp.callback_query(F.data.startswith("gpubp:"))
-async def public_group_search_page_callback(callback: types.CallbackQuery, state: FSMContext):
-    if not callback.message or callback.message.chat.type != "private" or callback.message.chat.id != callback.from_user.id:
-        await callback.answer("Bu amalni shaxsiy chatda bajaring.", show_alert=True)
-        return
-    try:
-        _prefix, token, page_text = callback.data.split(":", 2)
-        page = int(page_text)
-        data = await state.get_data()
-        if not token or token != data.get(PUBLIC_SEARCH_TOKEN_KEY):
-            raise ValueError
-    except (ValueError, IndexError):
-        await callback.answer("Qidiruv natijasi eskirgan. Qayta qidiring.", show_alert=True)
-        return
-    await callback.answer()
-    await _render_public_group_results(callback.message, state, page=page, edit=True)
-
-
-@dp.callback_query(F.data.startswith("gpub:"))
-async def public_group_search_select_callback(callback: types.CallbackQuery, state: FSMContext):
-    if not callback.message or callback.message.chat.type != "private" or callback.message.chat.id != callback.from_user.id:
-        await callback.answer("Bu amalni shaxsiy chatda bajaring.", show_alert=True)
-        return
-    try:
-        _prefix, token, index_text = callback.data.split(":", 2)
-        index = int(index_text)
-        data = await state.get_data()
-        results = data.get(PUBLIC_SEARCH_RESULTS_KEY) or []
-        if (
-            not token
-            or token != data.get(PUBLIC_SEARCH_TOKEN_KEY)
-            or index < 0
-            or index >= len(results)
-        ):
-            raise ValueError
-        item = results[index]
-        target = item["target"]
-        if not isinstance(target, dict) or target.get("kind") != "username":
-            raise ValueError
-    except (ValueError, IndexError, KeyError, TypeError):
-        await callback.answer("Qidiruv natijasi eskirgan. Qayta qidiring.", show_alert=True)
-        return
-    uid = callback.from_user.id
-    title = str(item.get("title") or "Guruh")
-    username = str(item.get("username") or target.get("value", ""))
-    confirm_token = secrets.token_urlsafe(5)
-    await state.update_data(**{
-        PENDING_JOIN_TARGETS_KEY: [target],
-        PENDING_JOIN_LABEL_KEY: f"{title} (@{username})",
-        PENDING_JOIN_TOKEN_KEY: confirm_token,
-        PENDING_JOIN_CREATED_AT_KEY: time.time(),
-    })
-    _schedule_pending_join_expiry(state, confirm_token)
-    text = (
-        "🔎 <b>Tanlangan guruh</b>\n\n"
-        f"{html.escape(title)} · <code>@{html.escape(username)}</code>\n\n"
-        "Ulangan Telegram akkaunti guruhga qo'shilish navbatiga qo'yiladi. "
-        "Kuzatuvga yozish alohida tanlanadi.\n"
-        f"Tasdiqlash {PENDING_JOIN_TTL_SECONDS // 60} daqiqa amal qiladi."
-    )
-    if count_user_groups(uid) >= MAX_USER_GROUPS:
-        text += f"\n\n⚠️ Kuzatuv limiti ({MAX_USER_GROUPS}) to'lgan; faqat akkauntni qo'shish mumkin."
-    await callback.answer()
-    await callback.message.answer(
-        text, parse_mode="HTML", reply_markup=_join_confirmation_markup(uid, confirm_token)
-    )
-
-
 @dp.callback_query(F.data == "gjoin:link")
 async def group_join_link_input_callback(callback: types.CallbackQuery, state: FSMContext):
     uid = callback.from_user.id
@@ -4059,8 +3836,6 @@ async def group_join_link_input_callback(callback: types.CallbackQuery, state: F
         return
     await state.set_state(AddGroup.waiting_join_links)
     await state.update_data(**{
-        PUBLIC_SEARCH_RESULTS_KEY: [],
-        PUBLIC_SEARCH_TOKEN_KEY: "",
         PENDING_JOIN_TARGETS_KEY: None,
         PENDING_JOIN_LABEL_KEY: None,
         PENDING_JOIN_TOKEN_KEY: None,
@@ -4101,8 +3876,8 @@ async def parse_join_links_message(message: types.Message, state: FSMContext):
         await message.answer(
             deletion_warning
             + f"Yaroqli @username yoki taklif havolasi topilmadi. Xato satrlar: {parsed.invalid_lines} ta.\n"
-            + "Guruh nomining o'zi yetarli emas; ochiq guruhni qidirish tugmasidan foydalaning.",
-            reply_markup=_group_add_methods_keyboard(),
+            + "Guruh nomining o'zi yetarli emas; username yoki taklif havolasi kerak.",
+            reply_markup=_group_add_link_keyboard(),
         )
         await state.clear()
         return
@@ -4116,8 +3891,6 @@ async def parse_join_links_message(message: types.Message, state: FSMContext):
         PENDING_JOIN_LABEL_KEY: label,
         PENDING_JOIN_TOKEN_KEY: confirm_token,
         PENDING_JOIN_CREATED_AT_KEY: time.time(),
-        PUBLIC_SEARCH_RESULTS_KEY: [],
-        PUBLIC_SEARCH_TOKEN_KEY: "",
     })
     _schedule_pending_join_expiry(state, confirm_token)
     await state.set_state(None)
