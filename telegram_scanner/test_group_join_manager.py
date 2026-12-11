@@ -58,7 +58,10 @@ class GroupJoinWorkerTests(unittest.IsolatedAsyncioTestCase):
             total_count=1,
         )
 
-    async def run_job(self, *, members=None, join_one=None, add_to_monitoring=None):
+    async def run_job(
+        self, *, members=None, join_one=None, add_to_monitoring=None,
+        archive_groups=None, monitoring_slots=0, user_group_count=0,
+    ):
         patchers = [
             patch.object(manager, "_get_client", return_value=self.client),
             patch.object(manager, "_load_member_groups", new=AsyncMock(return_value=members or {})),
@@ -68,13 +71,21 @@ class GroupJoinWorkerTests(unittest.IsolatedAsyncioTestCase):
         if join_one is not None:
             patchers.append(patch.object(manager, "_join_one_target", new=join_one))
         if add_to_monitoring is not None:
-            patchers.append(patch.object(manager, "_add_group_to_monitoring", new=add_to_monitoring))
+            patchers.extend([
+                patch.object(manager, "_add_group_to_monitoring", new=add_to_monitoring),
+                patch.object(manager, "count_user_groups", return_value=user_group_count),
+                patch.object(
+                    manager, "_monitoring_slots_needed", return_value=monitoring_slots
+                ),
+            ])
+        if archive_groups is not None:
+            patchers.append(patch.object(manager, "_archive_groups", new=archive_groups))
         with ExitStack() as stack:
             for patcher in patchers:
                 stack.enter_context(patcher)
             await manager._run_group_join_job(self.owner_id, self.job, self.client)
 
-    async def test_join_adds_monitoring_only_after_explicit_opt_in(self):
+    async def test_join_adds_monitoring_when_job_requests_it(self):
         self.job.add_to_monitoring = True
         target = dict(self.job.targets[0])
         tracker = MagicMock(return_value="added")
@@ -96,6 +107,131 @@ class GroupJoinWorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.run_job(join_one=join, add_to_monitoring=tracker)
         self.assertEqual(self.job.joined, 1)
         tracker.assert_not_awaited()
+
+    async def test_archive_happens_after_all_joins_and_monitoring_starts_after_archive(self):
+        channel_two = Channel(
+            id=708, title="Second Group", photo=ChatPhotoEmpty(), date=None,
+            megagroup=True, access_hash=56, username="second_group",
+        )
+        self.job.add_to_monitoring = True
+        self.job.archive_after_join = True
+        self.job.targets.append({
+            "kind": "username", "value": "second_group", "key": "username:second_group",
+        })
+        self.job.total_count = 2
+        events = []
+
+        async def join(_client, target, members):
+            entity = self.channel if target["value"] == "target_group" else channel_two
+            members[manager.utils.get_peer_id(entity)] = entity
+            events.append("join:" + target["value"])
+            return "joined", entity
+
+        async def archive(_client, entities):
+            events.append("archive")
+            self.assertEqual(entities, [self.channel, channel_two])
+
+        def track(_owner, target, _entity):
+            events.append("monitor:" + target["value"])
+            return "added"
+
+        await self.run_job(
+            join_one=join,
+            archive_groups=archive,
+            add_to_monitoring=track,
+        )
+
+        self.assertEqual(events, [
+            "join:target_group", "join:second_group", "archive",
+            "monitor:target_group", "monitor:second_group",
+        ])
+        self.assertEqual(self.job.archived, 2)
+        self.assertEqual(self.job.tracked_added, 2)
+        self.assertEqual(self.job.status, "completed")
+
+    async def test_partial_join_does_not_archive_or_start_monitoring(self):
+        self.job.add_to_monitoring = True
+        self.job.archive_after_join = True
+        self.job.targets.append({
+            "kind": "username", "value": "bad_target", "key": "username:bad_target",
+        })
+        self.job.total_count = 2
+
+        async def join(_client, target, members):
+            if target["value"] == "bad_target":
+                return "unsupported", None
+            members[manager.utils.get_peer_id(self.channel)] = self.channel
+            return "joined", self.channel
+
+        archive = AsyncMock()
+        tracker = MagicMock(return_value="added")
+        await self.run_job(
+            join_one=join,
+            archive_groups=archive,
+            add_to_monitoring=tracker,
+        )
+
+        self.assertEqual(self.job.status, "completed")
+        archive.assert_not_awaited()
+        tracker.assert_not_called()
+        self.assertIn("kuzatuv boshlanmadi", self.job.monitoring_skip_reason.casefold())
+
+    async def test_archive_flood_wait_stops_before_monitoring_without_retry(self):
+        self.job.add_to_monitoring = True
+        self.job.archive_after_join = True
+
+        async def join(_client, _target, members):
+            members[manager.utils.get_peer_id(self.channel)] = self.channel
+            return "joined", self.channel
+
+        archive = AsyncMock(side_effect=FloodWaitError(request=None, capture=19))
+        tracker = MagicMock(return_value="added")
+        await self.run_job(
+            join_one=join,
+            archive_groups=archive,
+            add_to_monitoring=tracker,
+        )
+
+        self.assertEqual(self.job.status, "rate_limited")
+        self.assertEqual(self.job.archive_failed, 1)
+        self.assertEqual(self.job.tracked_added, 0)
+        archive.assert_awaited_once()
+        tracker.assert_not_called()
+
+    async def test_full_monitoring_limit_prevents_partial_monitoring_writes(self):
+        self.job.add_to_monitoring = True
+        self.job.archive_after_join = True
+
+        async def join(_client, _target, members):
+            members[manager.utils.get_peer_id(self.channel)] = self.channel
+            return "joined", self.channel
+
+        async def archive(_client, _entities):
+            return None
+
+        tracker = MagicMock(return_value="added")
+        await self.run_job(
+            join_one=join,
+            archive_groups=archive,
+            add_to_monitoring=tracker,
+            monitoring_slots=1,
+            user_group_count=manager.MAX_USER_GROUPS,
+        )
+
+        self.assertEqual(self.job.status, "completed")
+        self.assertEqual(self.job.archived, 1)
+        self.assertEqual(self.job.tracked_added, 0)
+        self.assertEqual(self.job.tracking_failed, 1)
+        self.assertIn("joy yetarli emas", self.job.monitoring_skip_reason)
+        tracker.assert_not_called()
+
+    async def test_archive_request_uses_telegram_archive_folder(self):
+        await manager._archive_groups(self.client, [self.channel])
+        self.assertEqual(len(self.client.calls), 1)
+        request = self.client.calls[0]
+        self.assertEqual(request.__class__.__name__, "EditPeerFoldersRequest")
+        self.assertEqual(len(request.folder_peers), 1)
+        self.assertEqual(request.folder_peers[0].folder_id, 1)
 
     async def test_actual_join_rpc_is_sent_once_for_two_names_resolving_to_same_chat_id(self):
         self.job.targets.append({

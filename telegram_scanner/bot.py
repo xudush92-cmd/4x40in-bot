@@ -3497,12 +3497,20 @@ DIALOGS_PAGE_SIZE = 15
 DIALOGS_CACHE_KEY = "dialog_picker_dialogs"
 DIALOGS_SEARCH_KEY = "dialog_picker_search"
 DIALOGS_PAGE_KEY = "dialog_picker_page"
-PENDING_JOIN_TARGETS_KEY = "group_join_pending_targets"
-PENDING_JOIN_LABEL_KEY = "group_join_pending_label"
-PENDING_JOIN_TOKEN_KEY = "group_join_pending_token"
-PENDING_JOIN_CREATED_AT_KEY = "group_join_pending_created_at"
-PENDING_JOIN_TTL_SECONDS = 10 * 60
-_pending_join_expiry_tasks: set[asyncio.Task] = set()
+GROUP_JOIN_AUTO_CONSENT_KEY = "group_join_auto_notice_version"
+GROUP_JOIN_AUTO_CONSENT_VERSION = 1
+GROUP_JOIN_AUTO_NOTICE = (
+    "🔗 Username yoki taklif havolalarini yuboring (har biri alohida satrda).\n"
+    "Masalan: <code>@guruh_nomi</code> yoki <code>https://t.me/+...</code>. "
+    "Ko'pi bilan 100 ta; takrorlari birlashtiriladi.\n\n"
+    "Havolalarni yuborish ulangan akkauntni guruhlarga qo'shish, "
+    "ularni Telegram arxiviga ko'chirish va kuzatuvga yozishga rozilik hisoblanadi. "
+    "Kuzatuv barcha manzillarga a'zolik muvaffaqiyatli tasdiqlangandan keyin boshlanadi "
+    f"(har bir egaga ko'pi bilan {MAX_USER_GROUPS} ta guruh).\n"
+    "Agar havolalardan biri bajarilmasa yoki Telegram cheklovi chiqsa, "
+    "arxivlash va kuzatuv xavfsizlik uchun boshlanmaydi. Avtomatik qayta urinish yo'q.\n"
+    "Havolalarni yubormasdan bekor qilish: /cancel"
+)
 
 GROUP_MANUAL_TEXT = (
     "✍️ Guruh <b>manzili yoki ID</b> sidan birini yuboring:\n\n"
@@ -3758,55 +3766,6 @@ async def search_account_dialogs(message: types.Message, state: FSMContext):
     )
 
 
-def _pending_join_is_fresh(created_at, *, now: float | None = None) -> bool:
-    if not isinstance(created_at, (int, float)) or isinstance(created_at, bool):
-        return False
-    try:
-        age = (time.time() if now is None else now) - float(created_at)
-    except (OverflowError, TypeError, ValueError):
-        return False
-    return 0 <= age <= PENDING_JOIN_TTL_SECONDS
-
-
-async def _expire_pending_join_after_timeout(state: FSMContext, token: str) -> None:
-    try:
-        await asyncio.sleep(PENDING_JOIN_TTL_SECONDS)
-        data = await state.get_data()
-        if data.get(PENDING_JOIN_TOKEN_KEY) == token:
-            await state.update_data(**{
-                PENDING_JOIN_TARGETS_KEY: None,
-                PENDING_JOIN_LABEL_KEY: None,
-                PENDING_JOIN_TOKEN_KEY: None,
-                PENDING_JOIN_CREATED_AT_KEY: None,
-            })
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        logger.warning("Guruh taklifi muddati tugagach xotiradan o'chmadi")
-
-
-def _schedule_pending_join_expiry(state: FSMContext, token: str) -> None:
-    task = asyncio.create_task(_expire_pending_join_after_timeout(state, token))
-    _pending_join_expiry_tasks.add(task)
-    task.add_done_callback(_pending_join_expiry_tasks.discard)
-
-
-def _join_confirmation_markup(uid: int, token: str):
-    rows = [[InlineKeyboardButton(
-        text="✅ Faqat akkauntni guruhga qo'shish",
-        callback_data=f"gjconfirm:{token}:only",
-    )]]
-    if count_user_groups(uid) < MAX_USER_GROUPS:
-        rows.append([InlineKeyboardButton(
-            text="✅ Qo'shish va kuzatuvga yozish",
-            callback_data=f"gjconfirm:{token}:monitor",
-        )])
-    rows.append([InlineKeyboardButton(
-        text="✖️ Bekor qilish", callback_data=f"gjcancel:{token}"
-    )])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
 def _join_start_error(error: str) -> str:
     if str(error).startswith("flood_wait:"):
         try:
@@ -3836,17 +3795,11 @@ async def group_join_link_input_callback(callback: types.CallbackQuery, state: F
         return
     await state.set_state(AddGroup.waiting_join_links)
     await state.update_data(**{
-        PENDING_JOIN_TARGETS_KEY: None,
-        PENDING_JOIN_LABEL_KEY: None,
-        PENDING_JOIN_TOKEN_KEY: None,
-        PENDING_JOIN_CREATED_AT_KEY: None,
+        GROUP_JOIN_AUTO_CONSENT_KEY: GROUP_JOIN_AUTO_CONSENT_VERSION,
     })
     await callback.answer()
     await callback.message.answer(
-        "🔗 Username yoki taklif havolalarini yuboring (har biri alohida satrda).\n"
-        "Masalan: <code>@guruh_nomi</code> yoki <code>https://t.me/+...</code>. "
-        "Ko'pi bilan 100 ta; takrorlari birlashtiriladi.\n"
-        "Bekor qilish: /cancel",
+        GROUP_JOIN_AUTO_NOTICE,
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[_close_button()]]),
     )
@@ -3861,6 +3814,32 @@ async def parse_join_links_message(message: types.Message, state: FSMContext):
         await state.clear()
         await message.answer("Guruh qo'shish bekor qilindi.", reply_markup=menu_for(message.from_user.id))
         return
+
+    state_data = await state.get_data()
+    if state_data.get(GROUP_JOIN_AUTO_CONSENT_KEY) != GROUP_JOIN_AUTO_CONSENT_VERSION:
+        deletion_warning = ""
+        try:
+            await message.delete()
+        except Exception:
+            deletion_warning = (
+                "⚠️ Xabarni o'chira olmadim. Yopiq taklif havolasi bo'lsa, "
+                "uni chat tarixidan qo'lda o'chiring.\\n\\n"
+            )
+        await state.clear()
+        await state.set_state(AddGroup.waiting_join_links)
+        await state.update_data(**{
+            GROUP_JOIN_AUTO_CONSENT_KEY: GROUP_JOIN_AUTO_CONSENT_VERSION,
+        })
+        await message.answer(
+            deletion_warning
+            + "⚠️ Guruh qo'shish tartibi yangilandi. Iltimos, quyidagi shartlarni o'qib, "
+            "rozilik bersangiz havolalarni qayta yuboring.\\n\\n"
+            + GROUP_JOIN_AUTO_NOTICE,
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[_close_button()]]),
+        )
+        return
+
     parsed = parse_group_link_batch(text)
     # Taklif havolasi kirish kalitidir; bot javobida ko'rsatilmaydi va
     # imkon qadar chat tarixidan ham o'chiriladi.
@@ -3873,129 +3852,81 @@ async def parse_join_links_message(message: types.Message, state: FSMContext):
             "uni chat tarixidan qo'lda o'chiring.\n\n"
         )
     if not parsed.targets:
+        await state.clear()
         await message.answer(
             deletion_warning
             + f"Yaroqli @username yoki taklif havolasi topilmadi. Xato satrlar: {parsed.invalid_lines} ta.\n"
             + "Guruh nomining o'zi yetarli emas; username yoki taklif havolasi kerak.",
             reply_markup=_group_add_link_keyboard(),
         )
-        await state.clear()
         return
+    if parsed.invalid_lines or parsed.overflow:
+        await state.clear()
+        await message.answer(
+            deletion_warning
+            + f"Xato satrlar: {parsed.invalid_lines} ta · 100 tadan oshgan manzil: {parsed.overflow} ta.\n\n"
+            + "Xavfsizlik uchun hech qanday Telegram amali boshlanmadi. "
+            "Faqat yaroqli username yoki taklif havolalarini yuboring.",
+            reply_markup=_group_add_link_keyboard(),
+        )
+        return
+
     targets = [target.as_state() for target in parsed.targets]
     label = ", ".join(target.display for target in parsed.targets[:5])
     if len(parsed.targets) > 5:
         label += f" va yana {len(parsed.targets) - 5} ta"
-    confirm_token = secrets.token_urlsafe(5)
-    await state.update_data(**{
-        PENDING_JOIN_TARGETS_KEY: targets,
-        PENDING_JOIN_LABEL_KEY: label,
-        PENDING_JOIN_TOKEN_KEY: confirm_token,
-        PENDING_JOIN_CREATED_AT_KEY: time.time(),
-    })
-    _schedule_pending_join_expiry(state, confirm_token)
-    await state.set_state(None)
-    text = (
-        deletion_warning
-        + "🔗 <b>Havolalar tekshirildi</b>\n\n"
-        + f"Yagona manzil: <b>{len(parsed.targets)}</b> ta\n"
-        + f"Takror: <b>{parsed.duplicates}</b> ta · Xato satr: <b>{parsed.invalid_lines}</b> ta"
-    )
-    if parsed.overflow:
-        text += f" · 100 tadan oshib ketgan: <b>{parsed.overflow}</b> ta"
-    text += (
-        f"\n\n{html.escape(label)}\n\nDavom etish usulini tanlang. "
-        f"Tasdiqlash {PENDING_JOIN_TTL_SECONDS // 60} daqiqa amal qiladi."
-    )
-    if count_user_groups(message.from_user.id) >= MAX_USER_GROUPS:
-        text += f"\n\n⚠️ Kuzatuv limiti ({MAX_USER_GROUPS}) to'lgan; kuzatuvga qo'shish tanlovi berilmaydi."
-    await message.answer(
-        text, parse_mode="HTML",
-        reply_markup=_join_confirmation_markup(message.from_user.id, confirm_token),
-    )
-
-
-@dp.callback_query(F.data.startswith("gjconfirm:"))
-async def confirm_group_join_callback(callback: types.CallbackQuery, state: FSMContext):
-    if not callback.message or callback.message.chat.type != "private" or callback.message.chat.id != callback.from_user.id:
-        await callback.answer("Bu amalni shaxsiy chatda bajaring.", show_alert=True)
-        return
-    try:
-        _prefix, token, mode = callback.data.split(":", 2)
-    except ValueError:
-        await callback.answer("Tasdiqlash tugmasi noto'g'ri.", show_alert=True)
-        return
-    if mode not in {"only", "monitor"}:
-        await callback.answer("Tanlov noto'g'ri.", show_alert=True)
-        return
-    uid = callback.from_user.id
-    data = await state.get_data()
-    if token != data.get(PENDING_JOIN_TOKEN_KEY):
-        await callback.answer("Bu tasdiqlash eskirgan. Qayta boshlang.", show_alert=True)
-        return
-    created_at = data.get(PENDING_JOIN_CREATED_AT_KEY)
-    if not _pending_join_is_fresh(created_at):
-        await state.update_data(**{
-            PENDING_JOIN_TARGETS_KEY: None,
-            PENDING_JOIN_LABEL_KEY: None,
-            PENDING_JOIN_TOKEN_KEY: None,
-            PENDING_JOIN_CREATED_AT_KEY: None,
-        })
-        await callback.answer("Guruh ma'lumotlari eskirgan; xavfsizlik uchun o'chirildi. Qayta yuboring.", show_alert=True)
-        return
-    add_to_monitoring = mode == "monitor"
-    if add_to_monitoring and count_user_groups(uid) >= MAX_USER_GROUPS:
-        await callback.answer(
-            f"Kuzatuv limiti {MAX_USER_GROUPS} ta. Faqat akkauntni guruhga qo'shishni tanlang.",
-            show_alert=True,
-        )
-        return
-    targets = data.get(PENDING_JOIN_TARGETS_KEY)
-    if not targets:
-        await callback.answer("Tanlangan guruh topilmadi. Qayta qidiring.", show_alert=True)
-        return
-    label = data.get(PENDING_JOIN_LABEL_KEY, "tanlangan guruh(lar)")
     import group_join_manager
 
     started, error = await group_join_manager.start_group_join_job(
-        uid, targets, add_to_monitoring=add_to_monitoring
+        message.from_user.id,
+        targets,
+        add_to_monitoring=True,
+        archive_after_join=True,
     )
     await state.clear()
     if not started:
-        await callback.answer(_join_start_error(error), show_alert=True)
+        await message.answer(
+            deletion_warning + _join_start_error(error),
+            reply_markup=_group_add_link_keyboard(),
+        )
         return
-    await callback.answer("Navbat boshlandi")
-    controls = group_join_manager.group_join_job_controls(uid).get("inline_keyboard", [])
+
+    controls = group_join_manager.group_join_job_controls(message.from_user.id).get(
+        "inline_keyboard", []
+    )
     markup = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(**button) for button in row
     ] for row in controls])
-    await callback.message.answer(
-        f"⏳ <b>Guruh qo'shilish navbati boshlandi</b>\n{html.escape(str(label))}\n\n"
-        "Jarayon fonda ishlaydi. Telegram kutishni talab qilsa, navbat xavfsizlik uchun to'xtaydi.",
+    await message.answer(
+        deletion_warning
+        + "⏳ <b>Avtomatik navbat boshlandi</b>\n"
+        + f"Yagona manzil: <b>{len(parsed.targets)}</b> ta · Takror: <b>{parsed.duplicates}</b> ta\n"
+        + f"{html.escape(label)}\n\n"
+        + "Akkaunt guruhlarga navbat bilan qo'shiladi. Barcha manzillarda a'zolik tasdiqlansa, "
+        "chatlar arxivlanib, kuzatuv boshlanadi. Telegram cheklovi yoki manzil xatosi bo'lsa, "
+        "navbat xavfsizlik uchun to'xtaydi; avtomatik qayta urinish yo'q.",
         parse_mode="HTML",
         reply_markup=markup,
     )
 
 
-@dp.callback_query(F.data.startswith("gjcancel:"))
-async def cancel_pending_group_join_callback(callback: types.CallbackQuery, state: FSMContext):
+@dp.callback_query(F.data.startswith("gjconfirm:") | F.data.startswith("gjcancel:"))
+async def obsolete_group_join_confirmation_callback(
+    callback: types.CallbackQuery, state: FSMContext
+):
+    """Reject old inline confirmations after the automatic flow update."""
     if not callback.message or callback.message.chat.type != "private" or callback.message.chat.id != callback.from_user.id:
         await callback.answer("Bu amalni shaxsiy chatda bajaring.", show_alert=True)
         return
-    try:
-        _prefix, token = callback.data.split(":", 1)
-    except ValueError:
-        await callback.answer("Bekor qilish tugmasi noto'g'ri.", show_alert=True)
-        return
-    data = await state.get_data()
-    if token != data.get(PENDING_JOIN_TOKEN_KEY):
-        await callback.answer("Bu tasdiqlash eskirgan.", show_alert=True)
-        return
     await state.clear()
-    await callback.answer("Bekor qilindi")
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
     except Exception:
         pass
+    await callback.answer(
+        "Guruh qo'shish tartibi yangilandi. Havolalarni qayta yuboring.",
+        show_alert=True,
+    )
 
 
 @dp.callback_query(F.data.startswith("gjob:"))
