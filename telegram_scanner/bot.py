@@ -1416,8 +1416,8 @@ def _user_group_text(row) -> str:
         line = "⏳ Tekshirilmoqda..."
     elif status == "left":
         line = (
-            "🚪 Ulangan akkaunt guruhdan chiqqan — kuzatuv pauzada. "
-            "Qayta a'zo bo'lsangiz, avtomatik tiklanadi."
+            "🚪 Ulangan akkaunt guruhda a'zo emas — a'zolik tasdiqlangach "
+            "kuzatuv ro'yxatidan avtomatik olinadi."
         )
     elif status == "duplicate":
         line = "🔁 Takror yozuv — bu guruh boshqa qatorda bor, bu yozuv kuzatilmaydi."

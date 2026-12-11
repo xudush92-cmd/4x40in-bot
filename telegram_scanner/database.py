@@ -1015,7 +1015,7 @@ def mark_warned_today(user_id: int) -> None:
         )
 
 
-MAX_USER_GROUPS = 100
+MAX_USER_GROUPS = 200
 
 
 def count_user_groups(owner_user_id: int) -> int:

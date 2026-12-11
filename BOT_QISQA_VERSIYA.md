@@ -35,7 +35,7 @@ bilan 5000 kalitda ~2 ms/xabar. Shart: "kamida N ta kalit topilsin"
 2. Tasniflash "so'z bor/yo'q" darajasida — kontekst, inkor (`kerak emas`), savol shakli hisobga olinmaydi.
 3. Korpus kichik (qo'lda tuzilgan), o'zbek lotin/kirill aralashmasi va imlo xatolari ko'p.
 4. Faqat matnli xabarlar: rasm-caption, ovozli xabar, tahrirlangan xabar, reply/forward ichidagi matn qamrab olinmagan.
-5. 100 foydalanuvchi × 100 guruh shkalasida bitta jarayon / bitta SQLite / Telethon flood limitlari savol ostida.
+5. 100 foydalanuvchi × 200 guruh shkalasida bitta jarayon / bitta SQLite / Telethon flood limitlari savol ostida.
 6. Deduplikatsiya va prioritetlash yo'q (bir mijoz 3 guruhga yozsa 3 ta xabar keladi).
 
 **Savolim:** (a) emoji o'rniga ko'p belgili **vaznli skoring** (kalit so'z vazni + `kerak/bor` nisbati + savol shakli + emoji + telefon + xabar uzunligi) qurish to'g'rimi, formula va chegaralarni qanday tanlash kerak? (b) 50–500 xabarlik korpus bilan kichik ML modeli (NB/logreg) yoki embedding-asosidagi semantik qidiruv amaliymi? (c) foydalanuvchi "bu mijoz / bu haydovchi" bosib ro'yxatni o'zi o'rgatadigan feedback loop qanday quriladi? (d) qamrovni (media, tahrir, reply) eng arzon yo'l bilan qanday kengaytiraman? (e) shkalani qanday buzaman — worker'larga bo'lishmi yoki boshqa yondashuvmi? Iltimos, har bir javobda aniq qadam va qanday o'lchash mumkinligini yozing.

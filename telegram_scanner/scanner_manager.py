@@ -50,11 +50,11 @@ from database import (
     get_user_groups,
     get_user_group_created_at,
     delete_user_group,
+    delete_user_group_all,
     increment_counter,
     increment_user_counter,
     is_subscription_active,
     mark_user_group_error,
-    mark_user_group_left,
     mark_user_group_duplicate,
     mark_warned_today,
     resolve_user_group,
@@ -366,7 +366,7 @@ async def _resolve_owner_groups_once(owner_id: int, client: TelegramClient) -> N
 async def _audit_owner_group_membership(
     owner_id: int, client: TelegramClient,
 ) -> bool:
-    """A'zolikni davriy tekshiradi; tark etilgan guruhni o'chirmaydi."""
+    """A'zolikni tekshiradi; a'zo bo'lmagan guruhlarni kuzatuvdan o'chiradi."""
     tracked = [
         group for group in get_user_groups(owner_id)
         if group[3] is not None and group[6] in {"ok", "left"}
@@ -395,21 +395,22 @@ async def _audit_owner_group_membership(
         same_chat = [item for item in tracked if item[3] == chat_id]
         entity = dialog_by_id.get(chat_id)
         member = _is_active_member(entity)
-        if status == "ok" and not member:
-            changed = False
-            for item in same_chat:
-                if item[6] == "ok":
-                    changed = mark_user_group_left(item[0]) or changed
-            if changed:
+        if status in {"ok", "left"} and not member:
+            removed = delete_user_group_all(group_id, owner_id)
+            if removed:
                 title = old_title or "Guruh"
                 await send_to_bot_api(
                     "⚠️ <b>Guruhdan chiqib ketilgani yoki chiqarilgani aniqlandi</b>\n\n"
                     f"👥 {html.escape(title, quote=False)}\n"
-                    "Bu guruhdan yangi xabarlar kuzatilmaydi. Guruh yozuvi "
-                    "o'chirilmadi; akkaunt qayta a'zo bo'lsa, kuzatuv avtomatik tiklanadi.",
+                    "Kuzatuv ro'yxatidan avtomatik olib tashlandi va limitdagi joy "
+                    "bo'shatildi. Qayta a'zo bo'lsangiz, kuzatuv uchun guruhni "
+                    "yana qo'shing.",
                     chat_id=owner_id,
                 )
-                logger.info("[GROUP] owner=%s a'zolik yo'qoldi chat=%s", owner_id, chat_id)
+                logger.info(
+                    "[GROUP] owner=%s a'zolik yo'qoldi; yozuvlar o'chirildi=%s",
+                    owner_id, removed,
+                )
         elif status == "left" and member:
             title = getattr(entity, "title", "") or old_title or "Guruh"
             changed = False
