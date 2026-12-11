@@ -194,7 +194,11 @@ to'xtab qolmasligi uchun Always On / Reserved VM kerak bo'lishi mumkin.
    akkauntdagi barcha guruhlar avtomatik tortib kelinmaydi.
    Akkauntingiz shu guruhda a'zo bo'lishi shart: 30 soniya ichida
    tekshirilib, "✅ Guruh ulandi" yoki sababi bilan xato xabari keladi.
-   Xato bo'lsa 🔄 Qayta tekshirish tugmasi bor.
+   Xato bo'lsa 🔄 Qayta tekshirish tugmasi bor. Ulangan akkaunt guruhdan
+   chiqsa yoki chiqarilsa, a'zolik tekshiruvi buni tasdiqlagach (odatda
+   10 daqiqagacha, Telegram yangilanishi kelsa tezroq) guruh kuzatuv
+   ro'yxatidan o'chadi va limitdagi joy bo'shaydi; qayta a'zo bo'lganda
+   guruhni kuzatuvga qayta qo'shing.
 2. **📋 Guruhlarim** guruhlarni bitta sahifali xabarda (har sahifada 8 ta)
    ko'rsatadi. Ochishda ulangan akkaunt dialoglaridan joriy ochiq @username
    olinadi; ID orqali qo'shilgan ochiq guruhlar ham manzil bilan chiqadi.

@@ -12,7 +12,7 @@ os.environ.setdefault("BOT_TOKEN", "1:x")
 import database as db
 
 
-class UserGroupLimitTests(unittest.TestCase):
+class UserGroupLimitTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.db_patch = patch.object(
@@ -48,6 +48,39 @@ class UserGroupLimitTests(unittest.TestCase):
         added, error = db.add_user_group(self.owner, "@limit-test-after-delete")
         self.assertTrue(added, error)
         self.assertEqual(db.count_user_groups(self.owner), 200)
+
+    async def test_confirmed_membership_loss_removes_group_and_frees_slot(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        import scanner_manager
+
+        chat_id = -10061001002
+        for owner, input_value in (
+            (self.owner, "@group-left-test"),
+            (self.owner, str(chat_id)),  # same chat through a second alias
+            (self.owner + 1, "@other-owner-left-test"),
+        ):
+            added, error = db.add_user_group(owner, input_value)
+            self.assertTrue(added, error)
+            group_id = db.get_user_groups(owner)[-1][0]
+            self.assertTrue(db.resolve_user_group(group_id, chat_id, "Test group"))
+
+        self.assertEqual(db.count_user_groups(self.owner), 2)
+        self.assertEqual(db.count_user_groups(self.owner + 1), 1)
+        client = SimpleNamespace(get_dialogs=AsyncMock(return_value=[]))
+        with patch.object(
+            scanner_manager, "send_to_bot_api", new_callable=AsyncMock
+        ) as send:
+            self.assertTrue(
+                await scanner_manager._audit_owner_group_membership(self.owner, client)
+            )
+
+        self.assertEqual(db.count_user_groups(self.owner), 0)
+        self.assertEqual(db.count_user_groups(self.owner + 1), 1)
+        self.assertEqual(db.get_user_groups(self.owner + 1)[0][6], "ok")
+        send.assert_awaited_once()
+        self.assertIn("limitdagi joy", send.await_args.args[0].lower())
 
 
 if __name__ == "__main__":

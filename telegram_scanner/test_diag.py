@@ -344,7 +344,7 @@ class TestGroupMembershipAudit(unittest.IsolatedAsyncioTestCase):
     CHAT_ID = -1001234567890
     OWNER_ID = 12345
 
-    async def test_left_group_is_paused_and_owner_notified_once(self):
+    async def test_left_group_is_removed_and_owner_notified_once(self):
         import scanner_manager
 
         group = (
@@ -354,16 +354,36 @@ class TestGroupMembershipAudit(unittest.IsolatedAsyncioTestCase):
         client = SimpleNamespace(get_dialogs=AsyncMock(return_value=[]))
         with (
             patch.object(scanner_manager, "get_user_groups", return_value=[group]),
-            patch.object(scanner_manager, "mark_user_group_left", return_value=True) as mark_left,
+            patch.object(scanner_manager, "delete_user_group_all", return_value=1) as delete,
             patch.object(scanner_manager, "send_to_bot_api", new_callable=AsyncMock) as send,
         ):
             self.assertTrue(
                 await scanner_manager._audit_owner_group_membership(self.OWNER_ID, client)
             )
-        mark_left.assert_called_once_with(1)
+        delete.assert_called_once_with(1, self.OWNER_ID)
         send.assert_awaited_once()
         self.assertEqual(send.await_args.kwargs["chat_id"], self.OWNER_ID)
         self.assertIn("guruhdan chiqib ketilgani", send.await_args.args[0].lower())
+        self.assertIn("limitdagi joy", send.await_args.args[0].lower())
+
+    async def test_legacy_left_group_is_removed_on_next_successful_audit(self):
+        import scanner_manager
+
+        group = (
+            1, self.OWNER_ID, str(self.CHAT_ID), self.CHAT_ID,
+            "Test group", 1, "left", "a'zo emas",
+        )
+        client = SimpleNamespace(get_dialogs=AsyncMock(return_value=[]))
+        with (
+            patch.object(scanner_manager, "get_user_groups", return_value=[group]),
+            patch.object(scanner_manager, "delete_user_group_all", return_value=1) as delete,
+            patch.object(scanner_manager, "send_to_bot_api", new_callable=AsyncMock) as send,
+        ):
+            self.assertTrue(
+                await scanner_manager._audit_owner_group_membership(self.OWNER_ID, client)
+            )
+        delete.assert_called_once_with(1, self.OWNER_ID)
+        send.assert_awaited_once()
 
     async def test_rejoining_group_restores_watch(self):
         import scanner_manager
@@ -389,7 +409,7 @@ class TestGroupMembershipAudit(unittest.IsolatedAsyncioTestCase):
         send.assert_awaited_once()
         self.assertIn("qayta tiklandi", send.await_args.args[0])
 
-    async def test_dialog_fetch_failure_does_not_mark_group_left(self):
+    async def test_dialog_fetch_failure_does_not_remove_group(self):
         import scanner_manager
 
         group = (
@@ -399,13 +419,13 @@ class TestGroupMembershipAudit(unittest.IsolatedAsyncioTestCase):
         client = SimpleNamespace(get_dialogs=AsyncMock(side_effect=RuntimeError("offline")))
         with (
             patch.object(scanner_manager, "get_user_groups", return_value=[group]),
-            patch.object(scanner_manager, "mark_user_group_left") as mark_left,
+            patch.object(scanner_manager, "delete_user_group_all") as delete,
             patch.object(scanner_manager, "send_to_bot_api", new_callable=AsyncMock) as send,
         ):
             self.assertFalse(
                 await scanner_manager._audit_owner_group_membership(self.OWNER_ID, client)
             )
-        mark_left.assert_not_called()
+        delete.assert_not_called()
         send.assert_not_awaited()
 
 

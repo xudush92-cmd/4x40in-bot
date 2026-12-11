@@ -147,6 +147,10 @@ yoki guruh ulanishi bilan bog'liq bo'lishi mumkin — filtr bilan emas.
   rad etiladi.
 - Limit: bir foydalanuvchiga **200 ta guruh**.
 - Guruhni o'chirish = ro'yxatdan chiqarish (akkauntdan chiqmaydi).
+- Ulangan akkaunt guruhdan chiqsa yoki chiqarilsa, a'zolik tekshiruvi
+  buni tasdiqlagach (odatda 10 daqiqagacha, Telegram yangilanishi kelsa
+  tezroq) guruh kuzatuv ro'yxatidan avtomatik o'chadi va limitdagi joy
+  bo'shaydi; qayta a'zo bo'lganda guruhni qayta qo'shish kerak.
 
 ### 5.3 Kalit so'zlar (faqat admin)
 
