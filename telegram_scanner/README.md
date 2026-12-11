@@ -335,6 +335,9 @@ kerak. Agar xizmat bazasi boshqacha yo'lda bo'lsa, `--db` bilan ko'rsating.
 Baza faqat o'qish rejimida ochiladi. Bu ro'yxatdagi ID va guruh nomlari
 shaxsiy ma'lumot — ularni umumiy hisobotga yubormang. 5–10 ta turli guruhni
 ongli tanlang; tizim guruh turini yoki himoyasini avtomatik tasniflamaydi.
+Bir guruhdagi barcha egalar bo'yicha fan-out va urinishni ko'rish uchun har bir
+`owner_id:chat_id` juftligini alohida qo'shing; allowlistga kirmagan egalar
+uchun xabar mazmuni emas, umuman iz yozilmaydi.
 
 Systemd bilan `sudo systemctl edit scanner-bot.service` orqali mavjud boshqa
 sozlamalarga tegmasdan `[Service]` ostiga ikki `Environment="..."` qatorini
@@ -343,20 +346,33 @@ qo'shing va xizmatni qayta ishga tushiring. Masalan, UTC tugash vaqtini
 qatorni olib tashlang; boshqa drop-inlarni, ayniqsa mavjud 60 soniyalik sinovni,
 o'chirmang.
 
-Hisobot: `python3 telegram_scanner/group_timing_report.py --hours 1`. Standart
-hisobot guruhlarni G1, G2 kabi anonim ko'rsatadi. Faqat VPS terminalida
-`--show-ids` bilan G nomining egasi va chat IDsi ko'rinadi; uni ulashmang.
-Aliaslar shu hisobotdagi saralashga bog'liq. Natijada Telegram timestampidan
-handlergacha, filtr, yuborishgacha va Bot API javobigacha vaqtlar bor. Faqat
-filtrlangan matn/stiker hodisalari va haqiqiy yuborish urinishlari sanaladi;
-filtrdan o'tish yuborish kafolati emas (masalan, bloklangan yuboruvchi).
-Bot API javobi telefon ekranida ko'ringan vaqt emas. Sinov faqat passiv:
-guruhga qo'shilmaydi, qo'shimcha Telegram so'rovlari yoki sinov xabarlarini
-yubormaydi, ruxsatlarni o'zgartirmaydi.
+Hisobot: `python3 telegram_scanner/group_timing_report.py --hours 1` (ikki soatlik
+sinov uchun `--hours 2`). Standart hisobot guruhlarni G1, G2 va egalarni O1, O2
+kabi anonim ko'rsatadi. Faqat VPS terminalida `--show-ids` bilan egasi va chat
+IDlarini ko'rish mumkin; ulashmang. Aliaslar hisobotdagi saralashga bog'liq.
+
+Har bir tanlangan juftlik uchun guruh/akkaunt holati o'zgarishda yoki daqiqada
+bir yoziladi: tasdiqlangan guruh kuzatuvi, client/ulanish/update-loop holati,
+push yo'li kutilishi va fallback-poll tayinlanishi/worker holati. Xabarlar `push`, boshqa
+kuzatuvchidan `shared_push` yoki `fallback_poll` manbasi bilan belgilanadi;
+faqat tanlangan egalar uchun fan-out yo'naltirish yoki to'xtash kodi, filtr
+bosqichi/sababi, Bot API urinishining boshlanishi va natijasi yoziladi. Guruh
+bildirishnomasidagi `bsp`/`bsc` bloklash va `fb` fikr tugmalari action/outcome
+kodi bilan sanaladi; callback payload yoki ovoz tanlovi saqlanmaydi. Hisobotda
+Telegram timestampidan handlergacha, filtr va yuborish davomiyligi hamda
+manbalar, sabablar, urinishlar va tugma natijalari bor. `success` faqat Bot API
+qabul qilganini bildiradi, telefon ekranida ko'rinishini emas.
+
+Sinov passiv: guruhga qo'shilmaydi, qo'shimcha Telegram so'rovlari yoki sinov
+xabarlarini yubormaydi va ruxsatlarni o'zgartirmaydi. `SCANNER_POLL_ENABLED=0`
+fallback pollingni o'chiradi; push-share yo'li esa faol guruhlar ro'yxatidan
+ishlashda davom etadi.
 
 Xom `diagnostics/group_trials/owner_*.jsonl*` yozuvlarida owner/chat/xabar
 IDlari va vaqtlar bor: ularni maxfiy saqlang. Xabar matni, telefon, sessiya,
-yuboruvchi va kalit so'z yozilmaydi. Har bir owner uchun maksimum 5 ta 1 MiB
-fayl saqlanadi; rotatsiya sabab butun davrni qamrab olmasligi mumkin. Soatlar
-va Telegram timestamp aniqligi natijaga ta'sir qiladi. Test uchun faqat o'z
-guruhingizda xabar yuboring. `--hours` oynasini sinov muddatiga mos tanlang.
+yuboruvchi, kalit so'z, xom callback ma'lumoti yoki token yozilmaydi. Har bir
+owner uchun maksimum 5 ta 1 MiB fayl saqlanadi; yuqori trafikli guruhda rotatsiya
+sabab butun 1–2 soatlik davr qamralmasligi mumkin. Xom faylni yubormang; hisobot
+anonim bo'lsa ham, trafik andozalari shaxsiy bo'lishi mumkin. Soatlar va Telegram
+timestamp aniqligi natijaga ta'sir qiladi. Test uchun faqat o'z guruhingizda
+xabar yuboring. `--hours` oynasini sinov muddatiga mos tanlang.

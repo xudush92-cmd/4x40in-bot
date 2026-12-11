@@ -99,6 +99,7 @@ from login_manager import (
     validate_phone,
 )
 from session_crypto import decrypt_session, encrypt_session
+from scan_diagnostics import group_timing
 from matcher import (
     canonical_entry,
     parse_key_words,
@@ -3116,6 +3117,17 @@ def _feedback_remaining_markup(message):
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
+def _record_group_trial_button(callback, action: str, outcome: str) -> None:
+    """Faqat allowlistdagi egalar uchun callback turini, payloadsiz yozadi."""
+    try:
+        actor = getattr(getattr(callback, "from_user", None), "id", None)
+        if actor is not None:
+            group_timing.button_action(actor, action=action, outcome=outcome)
+    except Exception:
+        # Ixtiyoriy diagnostika bot tugmasi yoki authorizationni buzmasin.
+        logger.debug("Guruh trial tugma diagnostikasi yozilmadi")
+
+
 def _block_callback_owner(callback) -> int | None:
     """Shaxsiy chatda faqat o'z ro'yxatini boshqarish mumkin."""
     actor = getattr(getattr(callback, "from_user", None), "id", None)
@@ -3164,9 +3176,11 @@ async def ask_block_sender(callback: types.CallbackQuery):
         if not 0 < sender_id < 2**63 or sender_id == owner:
             raise ValueError
     except (ValueError, IndexError):
+        _record_group_trial_button(callback, "block_prompt", "invalid_data")
         await callback.answer("Yuboruvchi ID noto‘g‘ri.", show_alert=True)
         return
     if owner is None:
+        _record_group_trial_button(callback, "block_prompt", "forbidden_context")
         await callback.answer("Faqat shaxsiy chatda ishlaydi.", show_alert=True)
         return
     await callback.answer()
@@ -3179,6 +3193,7 @@ async def ask_block_sender(callback: types.CallbackQuery):
             _close_button(),
         ]]),
     )
+    _record_group_trial_button(callback, "block_prompt", "confirmation_requested")
 
 
 @dp.callback_query(F.data.startswith("bsc:"))
@@ -3189,12 +3204,17 @@ async def confirm_block_sender(callback: types.CallbackQuery):
         if not 0 < sender_id < 2**63 or sender_id == owner:
             raise ValueError
     except (ValueError, IndexError):
+        _record_group_trial_button(callback, "block_confirm", "invalid_data")
         await callback.answer("Yuboruvchi ID noto‘g‘ri.", show_alert=True)
         return
     if owner is None:
+        _record_group_trial_button(callback, "block_confirm", "forbidden_context")
         await callback.answer("Faqat shaxsiy chatda ishlaydi.", show_alert=True)
         return
     added = block_sender(owner, sender_id)
+    _record_group_trial_button(
+        callback, "block_confirm", "blocked" if added else "already_blocked",
+    )
     await callback.answer("Bloklandi" if added else "Allaqachon bloklangan")
     await callback.message.edit_text(
         f"🚫 <b>{sender_id}</b> siz uchun bloklangan. "
@@ -3250,22 +3270,34 @@ async def feedback_callback(callback: types.CallbackQuery):
     try:
         review_id, useful = int(parts[1]), parts[2] == "1"
     except (ValueError, IndexError):
+        _record_group_trial_button(callback, "lead_feedback", "invalid_data")
         await callback.answer("Xato ma'lumot.", show_alert=True)
         return
     review = db_get_lead_review(review_id)
     if not review:
+        _record_group_trial_button(callback, "lead_feedback", "review_missing")
         await callback.answer("Bildirishnoma topilmadi.", show_alert=True)
         return
     _id, owner_id, _words, _verdict = review
     actor = callback.from_user.id
     if actor != owner_id and actor != ADMIN_ID:
+        _record_group_trial_button(callback, "lead_feedback", "not_owner")
         await callback.answer(
             "Bu bildirishnoma sizga tegishli emas.", show_alert=True
         )
         return
     # Kim bosganidan qat'i nazar, bu tugmalar hech qachon vazn o'zgartirmaydi.
     # Vazn faqat adminning kalitlar menyusidagi qo'lda −/+ amali bilan o'zgaradi.
-    status = fb.record_vote(review_id, useful)
+    try:
+        status = fb.record_vote(review_id, useful)
+    except Exception:
+        _record_group_trial_button(callback, "lead_feedback", "error")
+        raise
+    _record_group_trial_button(
+        callback,
+        "lead_feedback",
+        {"missing": "vote_missing", "done": "already_voted"}.get(status, "accepted"),
+    )
     if status == "missing":
         text = "Bu bildirishnoma topilmadi (baza tozalangan bo'lishi mumkin)."
     elif status == "done":
