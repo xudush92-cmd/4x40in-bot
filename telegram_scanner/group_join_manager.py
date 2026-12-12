@@ -1,10 +1,9 @@
 """Isolated, background Telegram group join queue.
 
 The normal scanner continues to use its existing Telegram clients and update
-handlers. This module only joins, archives, and optionally monitors groups after
-the user submits links following a clear notice. Telegram restrictions stop the
-job without retries. Private invite hashes stay in memory, are never logged or
-echoed, and are discarded when a job ends.
+handlers. This module only issues explicit join requests after a user confirms
+them. Private invite hashes stay in memory, are never logged or echoed, and are
+discarded when a job ends.
 """
 from __future__ import annotations
 
@@ -26,7 +25,6 @@ from telethon.errors import (
     UserAlreadyParticipantError,
 )
 from telethon.tl.functions.channels import JoinChannelRequest
-from telethon.tl.functions.folders import EditPeerFoldersRequest
 from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
 from telethon.tl.types import (
     Channel,
@@ -35,7 +33,6 @@ from telethon.tl.types import (
     ChatForbidden,
     ChatInvite,
     ChatInviteAlready,
-    InputFolderPeer,
 )
 
 from database import (
@@ -56,8 +53,7 @@ logger = logging.getLogger(__name__)
 
 MAX_JOIN_TARGETS = MAX_GROUP_JOIN_LINKS
 JOIN_RPC_TIMEOUT_SECONDS = 30
-# Conservative spacing applies between actual membership-join RPCs, not to
-# groups already present in the account. Telegram may still impose a longer wait;
+# Deliberately conservative spacing. Telegram may still impose a longer wait;
 # FloodWait/PeerFlood stops the job and is never bypassed or auto-retried.
 JOIN_GAP_SECONDS = 60
 
@@ -71,23 +67,18 @@ class GroupJoinJob:
     targets: list[dict[str, str]]
     add_to_monitoring: bool
     total_count: int
-    archive_after_join: bool = False
     job_id: str = field(default_factory=lambda: secrets.token_urlsafe(5))
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     resume_event: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
-    last_join_request_at: float | None = None
     status: str = "queued"
     processed: int = 0
     joined: int = 0
     already_member: int = 0
     duplicate_chat: int = 0
-    archived: int = 0
-    archive_failed: int = 0
     tracked_added: int = 0
     tracked_existing: int = 0
     tracking_failed: int = 0
-    monitoring_skip_reason: str = ""
     approval_required: int = 0
     skipped: int = 0
     failed: int = 0
@@ -204,7 +195,6 @@ async def start_group_join_job(
     targets,
     *,
     add_to_monitoring: bool = False,
-    archive_after_join: bool = False,
 ) -> tuple[bool, str]:
     """Create a background job. This function makes no Telegram request."""
     safe = _safe_targets(targets)
@@ -228,7 +218,6 @@ async def start_group_join_job(
         targets=safe,
         add_to_monitoring=bool(add_to_monitoring),
         total_count=len(safe),
-        archive_after_join=bool(archive_after_join),
     )
     _jobs[owner_id] = job
     job.task = asyncio.create_task(_run_group_join_job(owner_id, job, client))
@@ -250,12 +239,9 @@ def get_group_join_job_status(owner_id: int) -> dict | None:
         "joined": job.joined,
         "already_member": job.already_member,
         "duplicate_chat": job.duplicate_chat,
-        "archived": job.archived,
-        "archive_failed": job.archive_failed,
         "tracked_added": job.tracked_added,
         "tracked_existing": job.tracked_existing,
         "tracking_failed": job.tracking_failed,
-        "monitoring_skip_reason": job.monitoring_skip_reason,
         "approval_required": job.approval_required,
         "skipped": job.skipped,
         "failed": job.failed,
@@ -265,7 +251,6 @@ def get_group_join_job_status(owner_id: int) -> dict | None:
         "stop_reason": job.stop_reason,
         "flood_wait_seconds": job.flood_wait_seconds,
         "add_to_monitoring": job.add_to_monitoring,
-        "archive_after_join": job.archive_after_join,
     }
 
 
@@ -322,12 +307,6 @@ def group_join_job_text(owner_id: int) -> str:
         f"Yangi a'zolik: <b>{job.joined}</b>\n"
         f"Allaqachon a'zo: <b>{job.already_member}</b>\n"
         f"Bir xil chat ID bo'yicha o'tkazildi: <b>{job.duplicate_chat}</b>\n"
-    )
-    if job.archive_after_join:
-        text += f"Arxivga o'tkazildi: <b>{job.archived}</b>\n"
-        if job.archive_failed:
-            text += f"Arxivga o'tkazib bo'lmadi: <b>{job.archive_failed}</b>\n"
-    text += (
         f"Kuzatuvga qo'shildi: <b>{job.tracked_added}</b>\n"
         f"Kuzatuvda oldindan bor: <b>{job.tracked_existing}</b>\n"
         f"Tasdiq kutilmoqda: <b>{job.approval_required}</b>\n"
@@ -336,14 +315,8 @@ def group_join_job_text(owner_id: int) -> str:
     )
     if not job.add_to_monitoring:
         text += "\nKuzatuvga qo'shish tanlanmagan; monitoring yozuvlari yaratilmagan.\n"
-    elif job.active:
-        text += "\nKuzatuv barcha manzillar muvaffaqiyatli bajarilgach boshlanadi.\n"
-    if job.archive_after_join and job.active:
-        text += "Arxivlash barcha a'zoliklar tasdiqlangandan keyin bajariladi.\n"
     if job.add_to_monitoring and job.tracking_failed:
         text += f"Kuzatuvga qo'shib bo'lmadi: <b>{job.tracking_failed}</b>\n"
-    if job.add_to_monitoring and job.monitoring_skip_reason:
-        text += f"\nKuzatuv boshlanmadi: {html.escape(job.monitoring_skip_reason)}\n"
     if job.joined_untracked:
         text += f"A'zo bo'lindi, chat aniqlanmadi: <b>{job.joined_untracked}</b>\n"
     if job.current and job.active:
@@ -375,58 +348,6 @@ def group_join_job_controls(owner_id: int) -> dict:
             {"text": "✖️ Bekor qilish", "callback_data": f"gjob:{job_id}:cancel"},
         ])
     return {"inline_keyboard": rows}
-
-
-def _member_username_map(members: dict[int, object]) -> dict[str, object]:
-    """Index usernames already present in the account's dialog snapshot."""
-    result: dict[str, object] = {}
-    for entity in members.values():
-        usernames = [getattr(entity, "username", None)]
-        usernames.extend(
-            getattr(item, "username", None)
-            for item in (getattr(entity, "usernames", None) or ())
-            if getattr(item, "active", True)
-        )
-        for username in usernames:
-            normalized = str(username or "").strip().lstrip("@").casefold()
-            if normalized:
-                result.setdefault(normalized, entity)
-    return result
-
-
-async def _archive_groups(client, entities: list[object]) -> None:
-    """Move the supplied dialogs to Telegram's built-in Archive folder."""
-    if not entities:
-        return
-    folder_peers = [
-        InputFolderPeer(peer=utils.get_input_peer(entity), folder_id=1)
-        for entity in entities
-    ]
-    await asyncio.wait_for(
-        client(EditPeerFoldersRequest(folder_peers=folder_peers)),
-        timeout=JOIN_RPC_TIMEOUT_SECONDS,
-    )
-
-
-def _matching_user_group_rows(target, chat_id: int, rows) -> list[tuple]:
-    target_key = str(target.get("key", ""))
-    matches = []
-    for row in rows:
-        same = str(row[3] or "") == str(chat_id) or str(row[2]) == str(chat_id)
-        if not same and row[2] and target_key:
-            parsed = parse_group_link_batch(str(row[2]), max_links=1)
-            same = any(item.key == target_key for item in parsed.targets)
-        if same:
-            matches.append(row)
-    return matches
-
-
-def _monitoring_slots_needed(owner_id: int, targets_by_chat: dict[int, tuple]) -> int:
-    rows = get_user_groups(owner_id)
-    return sum(
-        not _matching_user_group_rows(target, chat_id, rows)
-        for chat_id, (target, _entity) in targets_by_chat.items()
-    )
 
 
 async def _run_group_join_job(owner_id: int, job: GroupJoinJob, client) -> None:
@@ -468,17 +389,11 @@ async def _run_group_join_job(owner_id: int, job: GroupJoinJob, client) -> None:
             job.stop_reason = "A'zolik ro'yxatini tekshirib bo'lmadi; qo'shilish bajarilmadi."
             return
 
-        targets_by_chat: dict[int, tuple[dict[str, str], object]] = {}
-        member_usernames = _member_username_map(members)
-        loop = asyncio.get_running_loop()
-
-        async def before_join_request() -> bool:
-            if not await _wait_join_gap(job):
-                return False
-            job.last_join_request_at = loop.time()
-            return True
-
-        for target in list(job.targets):
+        handled_chat_ids: set[int] = set()
+        for index, target in enumerate(list(job.targets)):
+            if index and not await _wait_join_gap(job):
+                job.status = "cancelled" if job.cancel_event.is_set() else "stopping"
+                break
             if not await _wait_for_resume(job):
                 job.status = "cancelled"
                 break
@@ -491,17 +406,7 @@ async def _run_group_join_job(owner_id: int, job: GroupJoinJob, client) -> None:
                 else "Yopiq taklif havolasi"
             )
             try:
-                username_key = str(target.get("value", "")).strip().lstrip("@").casefold()
-                known_member = (
-                    member_usernames.get(username_key)
-                    if target.get("kind") == "username" else None
-                )
-                if known_member is not None:
-                    outcome, entity = "already_member", known_member
-                else:
-                    outcome, entity = await _join_one_target(
-                        client, target, members, before_join=before_join_request
-                    )
+                outcome, entity = await _join_one_target(client, target, members)
             except FloodWaitError as exc:
                 job.processed += 1
                 job.failed += 1
@@ -548,12 +453,6 @@ async def _run_group_join_job(owner_id: int, job: GroupJoinJob, client) -> None:
                     break
                 continue
 
-            if outcome == "cancelled":
-                job.processed += 1
-                job.status = "cancelled"
-                job.stop_reason = "Guruhga qo'shilish so'rovidan oldin navbat bekor qilindi."
-                break
-
             job.processed += 1
             if outcome == "approval_required":
                 job.approval_required += 1
@@ -584,152 +483,34 @@ async def _run_group_join_job(owner_id: int, job: GroupJoinJob, client) -> None:
                 job.joined_untracked += int(outcome == "joined")
                 job.skipped += int(outcome == "already_member")
                 continue
-            if chat_id in targets_by_chat:
+            if chat_id in handled_chat_ids:
                 job.duplicate_chat += 1
                 continue
-            targets_by_chat[chat_id] = (target, entity)
+            handled_chat_ids.add(chat_id)
             members[chat_id] = entity
-            member_usernames.update(_member_username_map({chat_id: entity}))
             if outcome == "joined":
                 job.joined += 1
             else:
                 job.already_member += 1
-
-        all_targets_joined = (
-            job.status in {"running", "pausing", "paused"}
-            and job.processed == job.total_count
-            and not job.failed
-            and not job.skipped
-            and not job.approval_required
-            and not job.joined_untracked
-            and bool(targets_by_chat)
-        )
-        if not all_targets_joined:
-            if job.archive_after_join and not job.stop_reason:
-                job.stop_reason = (
-                    "Barcha havolalar bo'yicha a'zolik tasdiqlanmagani uchun "
-                    "guruhlar arxivlanmadi."
-                )
             if job.add_to_monitoring:
-                job.monitoring_skip_reason = (
-                    "Barcha havolalar bo'yicha a'zolik tasdiqlanmagani uchun "
-                    "kuzatuv boshlanmadi."
-                )
-        else:
-            phase_ok = True
-            if not await _wait_for_resume(job):
-                job.status = "cancelled"
-                job.stop_reason = "Arxivlash va kuzatuv boshlanishidan oldin navbat bekor qilindi."
-                phase_ok = False
-
-            if phase_ok and job.cancel_event.is_set():
-                job.status = "cancelled"
-                job.stop_reason = "Arxivlash va kuzatuv boshlanishidan oldin navbat bekor qilindi."
-                phase_ok = False
-
-            if phase_ok and job.archive_after_join:
-                job.current = "Guruhlarni Telegram arxiviga o'tkazish"
                 try:
-                    await _archive_groups(
-                        client, [entity for _target, entity in targets_by_chat.values()]
-                    )
-                    job.archived = len(targets_by_chat)
-                except FloodWaitError as exc:
-                    job.archive_failed = len(targets_by_chat)
-                    await _stop_flood_wait(job, exc, "Guruhlarni arxivga o'tkazish")
-                    job.monitoring_skip_reason = (
-                        "Telegram kutish cheklovi sababli arxivlash tugamadi; "
-                        "kuzatuv boshlanmadi."
-                    )
-                    phase_ok = False
-                except PeerFloodError:
-                    job.archive_failed = len(targets_by_chat)
-                    job.status = "rate_limited"
-                    job.stop_reason = (
-                        "Telegram akkauntga cheklov berdi; arxivlash va navbat to'xtadi."
-                    )
-                    job.monitoring_skip_reason = "Telegram cheklovi sababli kuzatuv boshlanmadi."
-                    phase_ok = False
-                except (UnauthorizedError, AuthKeyError, AuthKeyNotFound):
-                    job.archive_failed = len(targets_by_chat)
-                    job.status = "session_error"
-                    job.stop_reason = "Sessiya xatosi sababli guruhlarni arxivlash bajarilmadi."
-                    job.monitoring_skip_reason = "Arxivlash bajarilmagani uchun kuzatuv boshlanmadi."
-                    phase_ok = False
-                except Exception as exc:
-                    job.archive_failed = len(targets_by_chat)
-                    if _is_session_error(exc):
-                        job.status = "session_error"
-                        job.stop_reason = "Sessiya xatosi sababli guruhlarni arxivlash bajarilmadi."
-                    else:
-                        job.status = "stopped_error"
-                        job.stop_reason = "Guruhlarni arxivlash xatosi sababli navbat to'xtadi."
-                        logger.warning(
-                            "Guruh arxivlash xato owner=%s type=%s",
-                            owner_id, type(exc).__name__,
-                        )
-                    job.monitoring_skip_reason = "Arxivlash bajarilmagani uchun kuzatuv boshlanmadi."
-                    phase_ok = False
-
-            if phase_ok and job.add_to_monitoring:
-                if not await _wait_for_resume(job):
-                    job.status = "cancelled"
-                    job.monitoring_skip_reason = "Navbat bekor qilindi; kuzatuv yozuvlari to'liq yaratilmagan."
-                    phase_ok = False
-                else:
-                    job.current = "Guruhlarni kuzatuvga yozish"
-
-            if phase_ok and job.add_to_monitoring:
-                try:
-                    available_count = count_user_groups(owner_id)
-                    slots_needed = _monitoring_slots_needed(owner_id, targets_by_chat)
+                    track_result = _add_group_to_monitoring(owner_id, target, entity)
                 except Exception as exc:
                     logger.warning(
-                        "Kuzatuv joyi tekshirilmadi owner=%s type=%s",
+                        "Monitoring yozuvi xato owner=%s type=%s",
                         owner_id, type(exc).__name__,
                     )
-                    job.tracking_failed = len(targets_by_chat)
-                    job.monitoring_skip_reason = (
-                        "Kuzatuv limiti tekshirilmagani uchun xavfsizlik maqsadida "
-                        "birorta guruh yozilmadi."
-                    )
-                    phase_ok = False
+                    track_result = "error"
+                if track_result == "added":
+                    job.tracked_added += 1
+                elif track_result in {"existing", "restored"}:
+                    job.tracked_existing += 1
                 else:
-                    if available_count + slots_needed > MAX_USER_GROUPS:
-                        job.tracking_failed = len(targets_by_chat)
-                        job.monitoring_skip_reason = (
-                            f"Kuzatuv limiti ({MAX_USER_GROUPS}) uchun joy yetarli emas; "
-                            "birorta guruh kuzatuvga yozilmadi."
-                        )
-                        phase_ok = False
-
-            if phase_ok and job.add_to_monitoring:
-                for target, entity in targets_by_chat.values():
-                    await asyncio.sleep(0)
-                    if not await _wait_for_resume(job):
-                        job.status = "cancelled"
-                        job.monitoring_skip_reason = (
-                            "Navbat bekor qilindi; kuzatuv yozuvlari qisman yaratilgan bo'lishi mumkin."
-                        )
-                        break
-                    try:
-                        track_result = _add_group_to_monitoring(owner_id, target, entity)
-                    except Exception as exc:
-                        logger.warning(
-                            "Monitoring yozuvi xato owner=%s type=%s",
-                            owner_id, type(exc).__name__,
-                        )
-                        track_result = "error"
-                    if track_result == "added":
-                        job.tracked_added += 1
-                    elif track_result in {"existing", "restored"}:
-                        job.tracked_existing += 1
+                    job.tracking_failed += 1
+                    if track_result == "limit":
+                        job.last_error = f"Kuzatuv limiti ({MAX_USER_GROUPS}) to'lgan; a'zolik saqlandi."
                     else:
-                        job.tracking_failed += 1
-                        if track_result == "limit":
-                            job.last_error = f"Kuzatuv limiti ({MAX_USER_GROUPS}) to'lgan; a'zolik saqlandi."
-                        else:
-                            job.last_error = "A'zolik bo'ldi, lekin kuzatuv yozuvi yaratilmadi."
+                        job.last_error = "A'zolik bo'ldi, lekin kuzatuv yozuvi yaratilmadi."
 
         if job.status == "stopping":
             job.status = "cancelled"
@@ -773,13 +554,7 @@ async def _load_member_groups(client) -> dict[int, object]:
     return result
 
 
-async def _join_one_target(
-    client,
-    target: dict[str, str],
-    members: dict[int, object],
-    *,
-    before_join=None,
-):
+async def _join_one_target(client, target: dict[str, str], members: dict[int, object]):
     if target["kind"] == "username":
         entity = await asyncio.wait_for(
             client.get_entity(target["value"]), timeout=JOIN_RPC_TIMEOUT_SECONDS
@@ -791,8 +566,6 @@ async def _join_one_target(
             return "already_member", entity
         if not isinstance(entity, Channel):
             return "unsupported", None
-        if before_join is not None and not await before_join():
-            return "cancelled", None
         try:
             await asyncio.wait_for(
                 client(JoinChannelRequest(entity)), timeout=JOIN_RPC_TIMEOUT_SECONDS
@@ -820,8 +593,6 @@ async def _join_one_target(
     if getattr(invite, "request_needed", False):
         return "approval_required", None
 
-    if before_join is not None and not await before_join():
-        return "cancelled", None
     previous_ids = set(members)
     try:
         joined = await asyncio.wait_for(
@@ -892,7 +663,7 @@ def _joined_entity(updates):
 
 
 def _add_group_to_monitoring(owner_id: int, target: dict[str, str], entity) -> str:
-    """Add after the user submits links following the auto-monitoring notice."""
+    """Add only after explicit opt-in, keyed by numeric Telegram chat ID."""
     try:
         chat_id = int(utils.get_peer_id(entity))
     except Exception:
@@ -900,7 +671,15 @@ def _add_group_to_monitoring(owner_id: int, target: dict[str, str], entity) -> s
     title = str(getattr(entity, "title", "") or getattr(entity, "username", "") or "Guruh")
 
     def matching_rows():
-        return _matching_user_group_rows(target, chat_id, get_user_groups(owner_id))
+        matches = []
+        for row in get_user_groups(owner_id):
+            same = str(row[3] or "") == str(chat_id) or str(row[2]) == str(chat_id)
+            if not same and row[2]:
+                parsed = parse_group_link_batch(str(row[2]), max_links=1)
+                same = any(item.key == target.get("key") for item in parsed.targets)
+            if same:
+                matches.append(row)
+        return matches
 
     def restore(rows):
         active = [row for row in rows if row[6] == "ok" and row[5]]
@@ -987,8 +766,7 @@ async def _wait_for_resume(job: GroupJoinJob) -> bool:
 
 async def _wait_join_gap(job: GroupJoinJob) -> bool:
     loop = asyncio.get_running_loop()
-    last_request = job.last_join_request_at
-    deadline = loop.time() if last_request is None else last_request + JOIN_GAP_SECONDS
+    deadline = loop.time() + JOIN_GAP_SECONDS
     while True:
         if not await _wait_for_resume(job):
             return False

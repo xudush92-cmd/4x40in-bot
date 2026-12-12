@@ -1,6 +1,7 @@
-"""Mock-based UI tests for the automatic link-based group join flow."""
+"""UI keyboard tests for the opt-in link-based group join flow."""
 import os
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 os.environ.setdefault("ADMIN_ID", "777")
@@ -9,7 +10,7 @@ os.environ.setdefault("API_HASH", "x")
 os.environ.setdefault("BOT_TOKEN", "1:x")
 
 import bot
-import group_join_manager
+from database import MAX_USER_GROUPS
 
 
 def buttons(markup):
@@ -31,121 +32,67 @@ class GroupJoinUiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("gjoin:link", callbacks)
         self.assertNotIn("gpublic_search", callbacks)
 
-    def test_auto_notice_explains_join_archive_monitoring_consent(self):
-        notice = bot.GROUP_JOIN_AUTO_NOTICE.casefold()
-        self.assertIn("rozilik", notice)
-        self.assertIn("arxiv", notice)
-        self.assertIn("kuzatuv", notice)
-        self.assertIn("avtomatik qayta urinish yo'q", notice)
-
-    async def test_link_submission_starts_join_archive_and_monitoring_automatically(self):
-        uid = 777
-        message = type("Message", (), {})()
-        message.text = "@first_group\n@second_group"
-        message.from_user = type("User", (), {"id": uid})()
-        message.delete = AsyncMock()
-        message.answer = AsyncMock()
-        state = type("State", (), {
-            "get_data": AsyncMock(return_value={
-                bot.GROUP_JOIN_AUTO_CONSENT_KEY: bot.GROUP_JOIN_AUTO_CONSENT_VERSION,
-            }),
-            "clear": AsyncMock(),
-        })()
-
-        with (
-            patch.object(
-                group_join_manager, "start_group_join_job",
-                new=AsyncMock(return_value=(True, "")),
-            ) as start_job,
-            patch.object(
-                group_join_manager, "group_join_job_controls",
-                return_value={"inline_keyboard": []},
-            ),
-        ):
-            await bot.parse_join_links_message(message, state)
-
-        start_job.assert_awaited_once()
-        args, kwargs = start_job.await_args
-        self.assertEqual(args[0], uid)
-        self.assertEqual([target["value"] for target in args[1]], [
-            "first_group", "second_group",
-        ])
-        self.assertTrue(kwargs["archive_after_join"])
-        self.assertTrue(kwargs["add_to_monitoring"])
-        message.delete.assert_awaited_once()
-        state.clear.assert_awaited_once()
-        message.answer.assert_awaited_once()
-        markup = message.answer.await_args.kwargs["reply_markup"]
+    def test_join_and_monitor_are_separate_explicit_choices(self):
+        with patch.object(bot, "count_user_groups", return_value=0):
+            markup = bot._join_confirmation_markup(777, "confirm7")
         callbacks = {button.callback_data for button in buttons(markup)}
-        self.assertFalse(any(
-            callback and callback.startswith("gjconfirm:") for callback in callbacks
-        ))
+        self.assertIn("gjconfirm:confirm7:only", callbacks)
+        self.assertIn("gjconfirm:confirm7:monitor", callbacks)
+        self.assertIn("gjcancel:confirm7", callbacks)
 
-    async def test_stale_confirmation_callback_clears_old_pending_state(self):
-        uid = 777
-        callback = type("Callback", (), {})()
-        callback.data = "gjconfirm:old-token:monitor"
-        callback.from_user = type("User", (), {"id": uid})()
-        callback.message = type("Message", (), {})()
-        callback.message.chat = type("Chat", (), {"type": "private", "id": uid})()
-        callback.message.edit_reply_markup = AsyncMock()
-        callback.answer = AsyncMock()
-        state = type("State", (), {"clear": AsyncMock()})()
+    def test_monitor_choice_is_hidden_when_owner_limit_is_full(self):
+        with patch.object(bot, "count_user_groups", return_value=MAX_USER_GROUPS):
+            markup = bot._join_confirmation_markup(777, "confirm8")
+        callbacks = {button.callback_data for button in buttons(markup)}
+        self.assertIn("gjconfirm:confirm8:only", callbacks)
+        self.assertNotIn("gjconfirm:confirm8:monitor", callbacks)
 
-        await bot.obsolete_group_join_confirmation_callback(callback, state)
+    def test_pending_confirmation_expiry_rejects_old_and_future_timestamps(self):
+        now = 1000.0
+        ttl = bot.PENDING_JOIN_TTL_SECONDS
+        self.assertTrue(bot._pending_join_is_fresh(now, now=now))
+        self.assertTrue(bot._pending_join_is_fresh(now - ttl, now=now))
+        self.assertFalse(bot._pending_join_is_fresh(now - ttl - 1, now=now))
+        self.assertFalse(bot._pending_join_is_fresh(now + 1, now=now))
+        self.assertFalse(bot._pending_join_is_fresh(True, now=now))
 
-        state.clear.assert_awaited_once()
-        callback.message.edit_reply_markup.assert_awaited_once_with(reply_markup=None)
-        callback.answer.assert_awaited_once()
-
-    async def test_old_link_state_reprompts_for_consent_before_automatic_actions(self):
-        uid = 777
-        message = type("Message", (), {})()
-        message.text = "https://t.me/+secret_invite_hash"
-        message.from_user = type("User", (), {"id": uid})()
-        message.delete = AsyncMock()
-        message.answer = AsyncMock()
-        state = type("State", (), {
-            "get_data": AsyncMock(return_value={}),
-            "update_data": AsyncMock(),
-            "clear": AsyncMock(),
-            "set_state": AsyncMock(),
-        })()
-
-        with patch.object(group_join_manager, "start_group_join_job", new=AsyncMock()) as start_job:
-            await bot.parse_join_links_message(message, state)
-
-        start_job.assert_not_awaited()
-        message.delete.assert_awaited_once()
+    async def test_expiry_task_clears_only_the_pending_request_with_matching_token(self):
+        state = SimpleNamespace(
+            get_data=AsyncMock(return_value={bot.PENDING_JOIN_TOKEN_KEY: "old"}),
+            update_data=AsyncMock(),
+        )
+        with patch.object(bot, "PENDING_JOIN_TTL_SECONDS", 0):
+            await bot._expire_pending_join_after_timeout(state, "stale")
+            state.update_data.assert_not_awaited()
+            await bot._expire_pending_join_after_timeout(state, "old")
         state.update_data.assert_awaited_once_with(**{
-            bot.GROUP_JOIN_AUTO_CONSENT_KEY: bot.GROUP_JOIN_AUTO_CONSENT_VERSION,
+            bot.PENDING_JOIN_TARGETS_KEY: None,
+            bot.PENDING_JOIN_LABEL_KEY: None,
+            bot.PENDING_JOIN_TOKEN_KEY: None,
+            bot.PENDING_JOIN_CREATED_AT_KEY: None,
         })
-        answer_text = message.answer.await_args.args[0]
-        self.assertIn("rozilik", answer_text.casefold())
-        self.assertNotIn("secret_invite_hash", answer_text)
-        state.clear.assert_awaited_once()
-        state.set_state.assert_awaited_once_with(bot.AddGroup.waiting_join_links)
 
-    async def test_invalid_line_prevents_automatic_telegram_actions(self):
+    async def test_expired_confirmation_clears_stored_targets_without_starting(self):
         uid = 777
-        message = type("Message", (), {})()
-        message.text = "@valid_group\nnot a link"
-        message.from_user = type("User", (), {"id": uid})()
-        message.delete = AsyncMock()
-        message.answer = AsyncMock()
-        state = type("State", (), {
-            "get_data": AsyncMock(return_value={
-                bot.GROUP_JOIN_AUTO_CONSENT_KEY: bot.GROUP_JOIN_AUTO_CONSENT_VERSION,
+        state = SimpleNamespace(
+            get_data=AsyncMock(return_value={
+                bot.PENDING_JOIN_TOKEN_KEY: "stale-token",
+                bot.PENDING_JOIN_CREATED_AT_KEY: 0,
+                bot.PENDING_JOIN_TARGETS_KEY: [
+                    {"kind": "invite", "value": "secret_hash"}
+                ],
             }),
-            "clear": AsyncMock(),
-        })()
-
-        with patch.object(group_join_manager, "start_group_join_job", new=AsyncMock()) as start_job:
-            await bot.parse_join_links_message(message, state)
-
-        start_job.assert_not_awaited()
-        message.answer.assert_awaited_once()
-        self.assertIn("Xavfsizlik uchun", message.answer.await_args.args[0])
+            update_data=AsyncMock(),
+        )
+        callback = SimpleNamespace(
+            data="gjconfirm:stale-token:only",
+            from_user=SimpleNamespace(id=uid),
+            message=SimpleNamespace(chat=SimpleNamespace(type="private", id=uid)),
+            answer=AsyncMock(),
+        )
+        await bot.confirm_group_join_callback(callback, state)
+        state.update_data.assert_awaited_once()
+        callback.answer.assert_awaited_once()
 
 
 if __name__ == "__main__":
