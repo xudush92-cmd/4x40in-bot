@@ -61,17 +61,12 @@ class GroupJoinWorkerTests(unittest.IsolatedAsyncioTestCase):
     async def run_job(
         self, *, members=None, join_one=None, add_to_monitoring=None,
         archive_groups=None, monitoring_slots=0, user_group_count=0,
-        wait_gap=None,
     ):
         patchers = [
             patch.object(manager, "_get_client", return_value=self.client),
             patch.object(manager, "_load_member_groups", new=AsyncMock(return_value=members or {})),
             patch.object(manager, "send_to_bot_api", self.notifier),
-            patch.object(
-                manager,
-                "_wait_join_gap",
-                new=wait_gap if wait_gap is not None else AsyncMock(return_value=True),
-            ),
+            patch.object(manager, "_wait_join_gap", new=AsyncMock(return_value=True)),
         ]
         if join_one is not None:
             patchers.append(patch.object(manager, "_join_one_target", new=join_one))
@@ -94,7 +89,7 @@ class GroupJoinWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.job.add_to_monitoring = True
         target = dict(self.job.targets[0])
         tracker = MagicMock(return_value="added")
-        async def join(_client, _target, members, **_kwargs):
+        async def join(_client, _target, members):
             members[manager.utils.get_peer_id(self.channel)] = self.channel
             return "joined", self.channel
         await self.run_job(join_one=join, add_to_monitoring=tracker)
@@ -105,49 +100,13 @@ class GroupJoinWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.notifier.assert_awaited_once()
 
     async def test_join_only_does_not_write_monitoring(self):
-        async def join(_client, _target, members, **_kwargs):
+        async def join(_client, _target, members):
             members[manager.utils.get_peer_id(self.channel)] = self.channel
             return "joined", self.channel
         tracker = AsyncMock()
         await self.run_job(join_one=join, add_to_monitoring=tracker)
         self.assertEqual(self.job.joined, 1)
         tracker.assert_not_awaited()
-
-    async def test_existing_public_username_membership_skips_rpc_and_join_delay(self):
-        chat_id = manager.utils.get_peer_id(self.channel)
-        wait_gap = AsyncMock(return_value=True)
-
-        await self.run_job(
-            members={chat_id: self.channel},
-            wait_gap=wait_gap,
-        )
-
-        self.assertEqual(self.job.already_member, 1)
-        self.assertEqual(self.job.joined, 0)
-        self.client.get_entity.assert_not_awaited()
-        wait_gap.assert_not_awaited()
-
-    async def test_join_delay_is_checked_only_for_actual_new_join_requests(self):
-        channel_two = Channel(
-            id=708, title="Second Group", photo=ChatPhotoEmpty(), date=None,
-            megagroup=True, access_hash=56, username="second_group",
-        )
-        self.job.targets.append({
-            "kind": "username", "value": "second_group", "key": "username:second_group",
-        })
-        self.job.total_count = 2
-        self.client.get_entity = AsyncMock(side_effect=[self.channel, channel_two])
-        wait_gap = AsyncMock(return_value=True)
-
-        await self.run_job(wait_gap=wait_gap)
-
-        join_requests = [
-            request for request in self.client.calls
-            if request.__class__.__name__ == "JoinChannelRequest"
-        ]
-        self.assertEqual(len(join_requests), 2)
-        self.assertEqual(wait_gap.await_count, 2)
-        self.assertEqual(self.job.joined, 2)
 
     async def test_archive_happens_after_all_joins_and_monitoring_starts_after_archive(self):
         channel_two = Channel(
@@ -162,7 +121,7 @@ class GroupJoinWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.job.total_count = 2
         events = []
 
-        async def join(_client, target, members, **_kwargs):
+        async def join(_client, target, members):
             entity = self.channel if target["value"] == "target_group" else channel_two
             members[manager.utils.get_peer_id(entity)] = entity
             events.append("join:" + target["value"])
@@ -198,7 +157,7 @@ class GroupJoinWorkerTests(unittest.IsolatedAsyncioTestCase):
         })
         self.job.total_count = 2
 
-        async def join(_client, target, members, **_kwargs):
+        async def join(_client, target, members):
             if target["value"] == "bad_target":
                 return "unsupported", None
             members[manager.utils.get_peer_id(self.channel)] = self.channel
@@ -221,7 +180,7 @@ class GroupJoinWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.job.add_to_monitoring = True
         self.job.archive_after_join = True
 
-        async def join(_client, _target, members, **_kwargs):
+        async def join(_client, _target, members):
             members[manager.utils.get_peer_id(self.channel)] = self.channel
             return "joined", self.channel
 
@@ -243,7 +202,7 @@ class GroupJoinWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.job.add_to_monitoring = True
         self.job.archive_after_join = True
 
-        async def join(_client, _target, members, **_kwargs):
+        async def join(_client, _target, members):
             members[manager.utils.get_peer_id(self.channel)] = self.channel
             return "joined", self.channel
 

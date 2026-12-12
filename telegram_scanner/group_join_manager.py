@@ -56,8 +56,7 @@ logger = logging.getLogger(__name__)
 
 MAX_JOIN_TARGETS = MAX_GROUP_JOIN_LINKS
 JOIN_RPC_TIMEOUT_SECONDS = 30
-# Conservative spacing applies between actual membership-join RPCs, not to
-# groups already present in the account. Telegram may still impose a longer wait;
+# Deliberately conservative spacing. Telegram may still impose a longer wait;
 # FloodWait/PeerFlood stops the job and is never bypassed or auto-retried.
 JOIN_GAP_SECONDS = 60
 
@@ -76,7 +75,6 @@ class GroupJoinJob:
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     resume_event: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
-    last_join_request_at: float | None = None
     status: str = "queued"
     processed: int = 0
     joined: int = 0
@@ -377,23 +375,6 @@ def group_join_job_controls(owner_id: int) -> dict:
     return {"inline_keyboard": rows}
 
 
-def _member_username_map(members: dict[int, object]) -> dict[str, object]:
-    """Index usernames already present in the account's dialog snapshot."""
-    result: dict[str, object] = {}
-    for entity in members.values():
-        usernames = [getattr(entity, "username", None)]
-        usernames.extend(
-            getattr(item, "username", None)
-            for item in (getattr(entity, "usernames", None) or ())
-            if getattr(item, "active", True)
-        )
-        for username in usernames:
-            normalized = str(username or "").strip().lstrip("@").casefold()
-            if normalized:
-                result.setdefault(normalized, entity)
-    return result
-
-
 async def _archive_groups(client, entities: list[object]) -> None:
     """Move the supplied dialogs to Telegram's built-in Archive folder."""
     if not entities:
@@ -469,16 +450,10 @@ async def _run_group_join_job(owner_id: int, job: GroupJoinJob, client) -> None:
             return
 
         targets_by_chat: dict[int, tuple[dict[str, str], object]] = {}
-        member_usernames = _member_username_map(members)
-        loop = asyncio.get_running_loop()
-
-        async def before_join_request() -> bool:
-            if not await _wait_join_gap(job):
-                return False
-            job.last_join_request_at = loop.time()
-            return True
-
-        for target in list(job.targets):
+        for index, target in enumerate(list(job.targets)):
+            if index and not await _wait_join_gap(job):
+                job.status = "cancelled" if job.cancel_event.is_set() else "stopping"
+                break
             if not await _wait_for_resume(job):
                 job.status = "cancelled"
                 break
@@ -491,17 +466,7 @@ async def _run_group_join_job(owner_id: int, job: GroupJoinJob, client) -> None:
                 else "Yopiq taklif havolasi"
             )
             try:
-                username_key = str(target.get("value", "")).strip().lstrip("@").casefold()
-                known_member = (
-                    member_usernames.get(username_key)
-                    if target.get("kind") == "username" else None
-                )
-                if known_member is not None:
-                    outcome, entity = "already_member", known_member
-                else:
-                    outcome, entity = await _join_one_target(
-                        client, target, members, before_join=before_join_request
-                    )
+                outcome, entity = await _join_one_target(client, target, members)
             except FloodWaitError as exc:
                 job.processed += 1
                 job.failed += 1
@@ -548,12 +513,6 @@ async def _run_group_join_job(owner_id: int, job: GroupJoinJob, client) -> None:
                     break
                 continue
 
-            if outcome == "cancelled":
-                job.processed += 1
-                job.status = "cancelled"
-                job.stop_reason = "Guruhga qo'shilish so'rovidan oldin navbat bekor qilindi."
-                break
-
             job.processed += 1
             if outcome == "approval_required":
                 job.approval_required += 1
@@ -589,7 +548,6 @@ async def _run_group_join_job(owner_id: int, job: GroupJoinJob, client) -> None:
                 continue
             targets_by_chat[chat_id] = (target, entity)
             members[chat_id] = entity
-            member_usernames.update(_member_username_map({chat_id: entity}))
             if outcome == "joined":
                 job.joined += 1
             else:
@@ -773,13 +731,7 @@ async def _load_member_groups(client) -> dict[int, object]:
     return result
 
 
-async def _join_one_target(
-    client,
-    target: dict[str, str],
-    members: dict[int, object],
-    *,
-    before_join=None,
-):
+async def _join_one_target(client, target: dict[str, str], members: dict[int, object]):
     if target["kind"] == "username":
         entity = await asyncio.wait_for(
             client.get_entity(target["value"]), timeout=JOIN_RPC_TIMEOUT_SECONDS
@@ -791,8 +743,6 @@ async def _join_one_target(
             return "already_member", entity
         if not isinstance(entity, Channel):
             return "unsupported", None
-        if before_join is not None and not await before_join():
-            return "cancelled", None
         try:
             await asyncio.wait_for(
                 client(JoinChannelRequest(entity)), timeout=JOIN_RPC_TIMEOUT_SECONDS
@@ -820,8 +770,6 @@ async def _join_one_target(
     if getattr(invite, "request_needed", False):
         return "approval_required", None
 
-    if before_join is not None and not await before_join():
-        return "cancelled", None
     previous_ids = set(members)
     try:
         joined = await asyncio.wait_for(
@@ -987,8 +935,7 @@ async def _wait_for_resume(job: GroupJoinJob) -> bool:
 
 async def _wait_join_gap(job: GroupJoinJob) -> bool:
     loop = asyncio.get_running_loop()
-    last_request = job.last_join_request_at
-    deadline = loop.time() if last_request is None else last_request + JOIN_GAP_SECONDS
+    deadline = loop.time() + JOIN_GAP_SECONDS
     while True:
         if not await _wait_for_resume(job):
             return False
