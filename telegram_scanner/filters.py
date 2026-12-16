@@ -7,10 +7,14 @@ so'zlarni yozadi, ortiqcha ro'yxat ko'paytirilmaydi.
 Tartib BITTA joyda — ``evaluate()`` da:
 
     1. Tizim (admin) to'xtatmaganmi
-    2. Tarif faolmi / bloklanmaganmi (admin bundan mustasno)
+    2. Hisob bloklanmaganmi; skaner yo'lida tarif faolligi faqat tafsilotlarga ta'sir qiladi
     3. Foydalanuvchining umumiy Stop/Start holati
     4. Xabar shu foydalanuvchining faol guruhidanmi
     5. Kalit so'zlar soni yoki ball shartga yetadimi
+
+    Production skaner va unga mos test ``allow_inactive_subscription=True``
+    ishlatadi: muddati tugagan tarif mos xabarni to'xtatmaydi, bildirishnomani
+    umumiy qiladi. Oddiy ``evaluate()`` chaqiruvi tarif tugaganda to'xtaydi.
 
 Emoji va stiker mavjudligi alohida bloklash yoki ball kamaytirish sababi emas.
 
@@ -77,6 +81,7 @@ class Verdict:
     threshold: float = 0.0
     own_threshold: bool = False
     tariff_active: bool = True
+    account_blocked: bool = False
     positives: dict = field(default_factory=dict)
     negatives: dict = field(default_factory=dict)
 
@@ -117,9 +122,11 @@ def evaluate(
 ) -> Verdict:
     """Xabar egasiga yuboriladimi — to'liq zanjir bo'yicha.
 
-    ``allow_inactive_subscription`` faqat skaner yo'lida ishlatiladi:
-    tarif bo'lmasa kalit/guruh/start filtrlari davom etadi, lekin qaytgan
-    verdict tafsilotlarni yashirish kerakligini ``tariff_active`` bilan bildiradi.
+    Production skaner va shu zanjirni tekshiruvchi namuna testi
+    ``allow_inactive_subscription=True`` ishlatadi: tarif bo'lmasa
+    keyin Start/guruh/kalit filtrlari davom etadi, verdict esa tafsilotlarni
+    yashirish kerakligini ``tariff_active`` bilan bildiradi. Boshqa
+    chaqiruvlarda standart ``False`` muddati tugagan tarifda to'xtaydi.
     O'qishlar keshdan beriladi; baza o'zgarsa kesh darhol yangilanadi.
     """
     with cached_read_connection() as conn:
@@ -181,6 +188,7 @@ def _evaluate_with_connection(
         row = get_user(owner_id, conn=conn)
         if row and row[3]:
             # Bloklangan foydalanuvchiga xabar ketmasligi shart.
+            verdict.account_blocked = True
             return finish("tariff", "hisobingiz bloklangan")
         expires = row[4] if row else 0
         import time as _time

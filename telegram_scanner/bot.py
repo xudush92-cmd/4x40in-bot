@@ -308,6 +308,93 @@ def subscription_text(user_row) -> str:
     return "💳 Tarif: ❌ faol emas (muddati tugagan yoki yoqilmagan)"
 
 
+def _tariff_active_for_scan(user_id: int, expires) -> bool:
+    """Skaner uchun tarif gate: admin ozod, oddiy foydalanuvchida muddat tekshiriladi."""
+    return is_admin(user_id) or bool(expires and int(expires) > int(time.time()))
+
+
+def _inactive_tariff_scan_note() -> str:
+    return (
+        "ℹ️ Tarif faol emasligi skanerni o‘zi to‘xtatmaydi. Start, Telegram "
+        "sessiyasi, tizim, kuzatuvdagi guruh va filtr shartlari bajarilsa, "
+        "mos xabar uchun faqat umumiy bildirishnoma yuborishga uriniladi; "
+        "mijoz tafsilotlari yashiriladi. Yetkazilishi Telegram/Bot API ga bog‘liq."
+    )
+
+
+def _scanner_filter_condition(user_id: int, keywords=None) -> tuple[bool, str]:
+    """Aniq imkonsiz shartlarni topadi; real xabar mosligini kafolatlamaydi."""
+    words = list(get_keywords() if keywords is None else keywords)
+    if not words:
+        return False, "❌ Kalit so‘zlar kiritilmagan"
+
+    if get_match_mode() == "weight":
+        threshold = get_user_score_threshold(user_id)
+        positive_ceiling = sum(
+            max(0.0, float(weight))
+            for _word, weight, _strict in get_keywords_weighted()
+        )
+        if threshold > positive_ceiling:
+            return False, (
+                f"⚠️ Ball chegarasi: <b>{threshold:g}</b>, ammo ijobiy "
+                f"kalitlarning eng yuqori jami <b>{positive_ceiling:g}</b> — "
+                "bu shartdan xabar o‘ta olmaydi"
+            )
+        return True, (
+            f"✅ Ball chegarasi: <b>{threshold:g}</b> "
+            f"(ijobiy kalitlarning yuqori chegarasi: {positive_ceiling:g}; "
+            f"kalitlar: {len(words)} ta)"
+        )
+
+    required = get_user_match_count(user_id)
+    if required > len(words):
+        return False, (
+            f"⚠️ Kamida {required} ta kalit kerak, lekin kalitlar "
+            f"{len(words)} ta — shart bajarilmaydi"
+        )
+    return True, (
+        f"✅ Shart: kamida {required} ta kalit mos kelishi kerak "
+        f"(kalitlar: {len(words)} ta)"
+    )
+
+
+def _scanner_working_line(
+    *, blocked: bool, awaiting: bool, session_enc, session_status: str | None,
+    system_on: bool, scanner_enabled: bool, client_online: bool,
+    active_group_count: int, condition_ok: bool, tariff_active: bool,
+) -> str:
+    """Filtr va sessiya gate'lariga mos readiness matni; yetkazishni va'dalamaydi."""
+    status = (session_status or "none").lower()
+    if not system_on:
+        return "⏸ Skaner to‘xtatilgan — admin tizimni umumiy o‘chirgan"
+    if blocked:
+        return "❌ Ishlamaydi — foydalanuvchi bloklangan"
+    if awaiting:
+        return "⏳ Ishga tayyor emas — akkaunt admin tasdig‘ini kutmoqda"
+    if not session_enc:
+        return "❌ Ishlamaydi — Telegram akkaunt ulanmagan"
+    if status == "invalid":
+        return "❌ Ishlamaydi — Telegram sessiyani bekor qilgan, qayta ulang"
+    if status == "mismatch":
+        return "❌ Ishlamaydi — sessiya boshqa akkauntga tegishli, qayta ulang"
+    if not scanner_enabled:
+        return "⏸ Ishlamaydi — foydalanuvchi Stop bosgan; Start bosing"
+    if not client_online:
+        if status in {"temporary", "error"}:
+            return "⏳ Ishga tayyor emas — sessiya vaqtincha uzilgan, qayta ulanish kutilmoqda"
+        return "⚠️ Ishga tayyor emas — Telegram sessiya clienti offline"
+    if active_group_count <= 0:
+        return "❌ Ishlamaydi — faol va kuzatuvga tayyor guruh yo‘q"
+    if not condition_ok:
+        return "❌ Ishlamaydi — hozirgi kalit/ball shartidan xabar o‘ta olmaydi"
+    if not tariff_active:
+        return (
+            "🟡 Skaner sozlamalari tayyor — tarif faol emas; mos xabar uchun "
+            "faqat umumiy bildirishnoma yuborishga uriniladi"
+        )
+    return "✅ Sozlamalar tayyor — mos xabar uchun bildirishnoma yuborishga uriniladi"
+
+
 def menu_for(user_id: int):
     """Rolga mos menyu: admin — boshqaruv, oddiy — foydalanuvchi menyusi."""
     if is_admin(user_id):
@@ -379,7 +466,7 @@ def account_status_text(user_id: int) -> str:
     elif status_code in {"temporary", "error"}:
         conn = "⏳ ulanishda vaqtinchalik muammo — qayta ulanishga uriniladi"
     else:
-        conn = "✅ Telegram akkaunt ulangan"
+        conn = "✅ Telegram sessiya saqlangan"
     phone_text = phone or "—"
     if phone and len(phone) > 6:
         phone_text = phone[:4] + " *** " + phone[-2:]
@@ -387,22 +474,41 @@ def account_status_text(user_id: int) -> str:
         time.strftime("%d.%m.%Y %H:%M", time.localtime(last_found))
         if last_found else "hali yo'q"
     )
+    groups = get_user_groups(user_id)
+    active_group_count = sum(1 for group in groups if group[6] == "ok" and group[5] == 1)
+    condition_ok, condition_text = _scanner_filter_condition(user_id)
+    try:
+        import scanner_manager
+
+        client_online = scanner_manager.is_client_online(user_id)
+    except Exception:
+        client_online = False
+    tariff_active = _tariff_active_for_scan(user_id, expires)
+    working_line = _scanner_working_line(
+        blocked=bool(blocked), awaiting=bool(awaiting), session_enc=session_enc,
+        session_status=status_code, system_on=get_setting("is_active") == "1",
+        scanner_enabled=bool(_scanner_on), client_online=client_online,
+        active_group_count=active_group_count, condition_ok=condition_ok,
+        tariff_active=tariff_active,
+    )
+    subscription_line = (
+        "💳 Tarif: 👑 admin — tarif talab qilinmaydi"
+        if is_admin(user_id)
+        else subscription_text(get_user(user_id))
+        + "\n\nTarif masalasi admin bilan og'zaki hal qilinadi."
+    )
+    if not is_admin(user_id) and not blocked and not tariff_active:
+        subscription_line += "\n\n" + _inactive_tariff_scan_note()
     return (
         "📱 <b>Akkaunt holati</b>\n\n"
         f"👤 Ism: <b>{html.escape(full_name or _name or '—')}</b>\n"
         f"📞 Telefon: <b>{html.escape(phone_text)}</b>\n"
         f"🔐 Sessiya: {conn}\n"
         f"📡 Skaner sozlamasi: {'▶️ yoniq' if _scanner_on else '⏸ oʻchirilgan'}\n"
-        + (f"🔔 Ball chegarasi: <b>{get_user_score_threshold(_uid):g}</b>\n\n"
-           if get_match_mode() == "weight" else
-           f"🔔 Xabar sharti: kamida <b>{get_user_match_count(_uid)}</b> ta kalit\n\n")
-        + (
-            "💳 Tarif: 👑 admin — tarif talab qilinmaydi"
-            if is_admin(user_id)
-            else subscription_text(get_user(user_id))
-            + "\n\nTarif masalasi admin bilan og'zaki hal qilinadi."
-        )
-        + f"\n🕐 Oxirgi topilgan xabar: {last}"
+        f"🧪 Skaner holati: <b>{working_line}</b>\n"
+        f"🔔 {condition_text}\n\n"
+        f"{subscription_line}\n"
+        f"🕐 Oxirgi topilgan xabar: {last}"
     )
 
 
@@ -680,7 +786,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
         "Assalomu alaykum! 👋 Mijozlar xabarlarini qabul qilish "
         "botiga xush kelibsiz.\n\n"
         + subscription_text(row)
-        + "\n\nTarif faol bo'lsa, topilgan xabarlar shu chatga keladi."
+        + "\n\nTarif faol bo'lsa, odatiy mos xabar tafsilotlari ko'rinadi; himoyalangan xabarlarda Telegram cheklovlari amal qiladi. Tarif faol bo'lmasa skaner to'xtamaydi va faqat umumiy bildirishnomaga urinadi. Buning uchun sessiya, Start, tizim, faol guruh va filtr shartlari bajarilishi kerak; yetkazilish Telegram/Bot API ga bog'liq."
         + session_notice,
         parse_mode="HTML",
         reply_markup=user_menu_for(user.id),
@@ -1125,18 +1231,23 @@ async def _complete_signed_in(message: types.Message, state: FSMContext, uid: in
         except Exception:
             logger.warning("Admin client start (login) xatosi")
         text = (
-            "✅ <b>Login muvaffaqiyatli!</b>\n\nAkkauntingiz ulandi va skaner tayyor. "
-            "Endi ➕ Guruh qo'shish orqali guruhingizni qo'shing."
+            "✅ <b>Login muvaffaqiyatli!</b>\n\nAkkaunt ulandi, Telegram "
+            "sessiya clienti ishga tushdi. Bu bildirishnoma kelishini "
+            "kafolatlamaydi: guruh, Start, umumiy tizim va filtr shartlari "
+            "ham tayyor bo'lishi kerak. 📱 Akkaunt holatini tekshiring."
             if started else
-            "⚠️ Sessiya saqlandi, ammo skaner hozir ishga tushmadi. Akkaunt holatini tekshiring."
+            "⚠️ Sessiya saqlandi, ammo Telegram client hozir ishga tushmadi. "
+            "📱 Akkaunt holatini tekshiring."
         )
         await message.answer(text, parse_mode="HTML", reply_markup=main_menu(admin=True))
         return
 
     await message.answer(
         "✅ <b>Login muvaffaqiyatli!</b>\n\n"
-        "⏳ Endi admin tasdiqlashini kuting — tasdiqlangach, akkauntingiz "
-        "ishlaydi va xabar keladi.",
+        "⏳ Endi admin tasdiqlashini kuting. Tasdiqdan keyin sessiya "
+        "ishga tushadi; bildirishnoma uchun Start, umumiy tizim, faol guruh "
+        "va mos filtr sharti ham kerak. Tarif faol bo'lmasa, faqat umumiy "
+        "bildirishnoma yuborishga uriniladi.",
         parse_mode="HTML",
         reply_markup=user_menu_for(uid),
     )
@@ -1213,8 +1324,11 @@ async def registration_approve(callback: types.CallbackQuery):
         await bot.send_message(
             uid,
             "🎉 <b>Hisobingiz tasdiqlandi!</b>\n\n"
-            "Endi guruhlaringizni qo'shishingiz mumkin. Topilgan xabarlar "
-            "tarif faol bo'lganda keladi.\n\n" + account_status_text(uid),
+            "Endi guruhlaringizni qo'shishingiz mumkin. Tarif faol bo'lsa, odatiy "
+            "mos xabar tafsilotlari ko'rinadi; himoyalangan xabarlarda Telegram "
+            "cheklovlari amal qiladi. Tarif faol bo'lmasa skaner "
+            "to'xtamaydi va faqat umumiy bildirishnoma yuborishga urinadi.\n\n"
+            + account_status_text(uid),
             parse_mode="HTML",
             reply_markup=user_menu_for(uid),
         )
@@ -1741,9 +1855,12 @@ async def user_scanner_toggle(message: types.Message, state: FSMContext):
         # Bu tugma faqat sozlamani o'zgartiradi; sessiya, tarif yoki
         # haqiqiy xabar yetkazilishini tasdiqlamaydi.
         text = ("🟢 <b>Skaner sozlamasi yoqildi.</b>\n"
-                "Guruhlar kuzatilishi uchun akkaunt ulangan, tarif faol "
-                "va guruhlar kuzatuvda bo'lishi kerak. "
-                "📱 Akkaunt holatini tekshiring.")
+                "Bu faqat Start sozlamasini o'zgartiradi. Mos bildirishnoma "
+                "uchun Telegram sessiyasi onlayn, tizim yoqilgan, guruh "
+                "kuzatuvda va filtrga mos xabar bo'lishi kerak. Tarif faol "
+                "bo'lmasa ham tarifning o'zi skanerlashni to'xtatmaydi; mos "
+                "topilmada mijoz tafsilotlari yashiriladi. Yetkazilishi "
+                "Telegram/Bot API ga bog'liq. 📱 Akkaunt holatini tekshiring.")
     else:
         text = ("🔴 <b>Skaner to'xtatildi.</b>\nBarcha guruhlaringizdan "
                 "xabar kelishi to'xtaydi (guruhlar o'chmaydi).")
@@ -1848,14 +1965,19 @@ def _scan_diag_lines(uid: int) -> list[str]:
 
 
 def _session_block_note(uid: int) -> str | None:
-    """Sessiya tufayli xabar kelmayotgan bo'lsa — ogohlantirish matni."""
+    """Namuna filtri o'tsa ham skanerni to'sadigan akkaunt/sessiya holati."""
     row = get_user_full(uid)
     if not row:
         return (
             "❌ <b>Akkaunt ulanmagan</b> — guruhlardan xabar umuman "
             "kelmaydi. 📱 Akkaunt holati → 🔑 Akkauntni ulash."
         )
-    session_enc, status_code = row[8], (row[11] or "none").lower()
+    blocked, session_enc, awaiting = bool(row[3]), row[8], bool(row[10])
+    status_code = (row[11] or "none").lower()
+    if blocked:
+        return "⛔ <b>Hisob bloklangan</b> — skaner bu foydalanuvchi uchun ishlamaydi."
+    if awaiting:
+        return "⏳ <b>Admin tasdig‘i kutilmoqda</b> — akkaunt tasdiqlanmaguncha skaner tayyor emas."
     if not session_enc:
         return (
             "❌ <b>Akkaunt ulanmagan</b> — guruhlardan xabar umuman "
@@ -1868,18 +1990,31 @@ def _session_block_note(uid: int) -> str | None:
             "🔑 Akkauntni ulash bilan qayta ulang (pastdagi natija faqat "
             "filtrlar bo'yicha)."
         )
+    if status_code == "mismatch":
+        return (
+            "❌ <b>Sessiya akkauntga mos emas</b> — qayta ulash kerak "
+            "(pastdagi natija faqat filtrlar bo'yicha)."
+        )
+    if status_code in {"temporary", "error"}:
+        return "⏳ <b>Sessiya ulanmayapti</b> — qayta ulanish kutilmoqda."
     return None
 
 
 def scan_test_report(uid: int, text: str) -> str:
     """Namuna xabarni HAQIQIY skaner zanjiridan o'tkazib, hisobot beradi.
 
-    filters.evaluate() — real skaner ishlatadigan aynan o'sha funksiya,
-    shuning uchun bu yerda "o'tdi" degan xabar haqiqatda ham o'tadi.
+    filters.evaluate() real skaner bilan bir xil inactive-tariff ruxsati
+    bilan chaqiriladi, lekin guruh tekshiruvi va Telegram yetkazilishi alohida.
     """
     from filters import evaluate
 
-    verdict = evaluate(uid, text, check_group=False)
+    verdict = evaluate(
+        uid, text, check_group=False, allow_inactive_subscription=True
+    )
+    report_user = get_user(uid)
+    tariff_active = _tariff_active_for_scan(
+        uid, report_user[4] if report_user else 0
+    )
     lines = ["🧪 <b>Skaner testi</b>", ""]
 
     # Filtrlar "o'tdi" desa ham, sessiya bekor bo'lsa xabar kelmaydi —
@@ -1906,6 +2041,8 @@ def scan_test_report(uid: int, text: str) -> str:
     warn = count_warning(verdict.required) if verdict.mode == "count" else ""
     if warn:
         lines += ["", warn]
+    if report_user and not report_user[3] and not tariff_active:
+        lines += ["", _inactive_tariff_scan_note()]
 
     lines += _scan_diag_lines(uid)
 
@@ -1924,7 +2061,8 @@ def scan_test_report(uid: int, text: str) -> str:
 
 def _user_scan_status_text(uid: int) -> str:
     groups = get_user_groups(uid)
-    ok = sum(1 for g in groups if g[6] == "ok")
+    ready_groups = sum(1 for g in groups if g[6] == "ok" and g[5] == 1)
+    paused_groups = sum(1 for g in groups if g[6] == "ok" and g[5] != 1)
     pending = sum(1 for g in groups if g[6] == "pending")
     errored = sum(1 for g in groups if g[6] == "error")
     try:
@@ -1933,27 +2071,47 @@ def _user_scan_status_text(uid: int) -> str:
         online = scanner_manager.is_client_online(uid)
     except Exception:
         online = False
+    row = get_user_full(uid)
+    blocked = bool(row and row[3])
+    expires = row[4] if row else 0
+    session_enc = row[8] if row else None
+    awaiting = bool(row and row[10])
+    session_status = row[11] if row else "none"
+    scanner_enabled = get_user_scanner_enabled(uid)
+    system_on = get_setting("is_active") == "1"
+    condition_ok, condition_text = _scanner_filter_condition(uid)
+    tariff_active = _tariff_active_for_scan(uid, expires)
+    working_line = _scanner_working_line(
+        blocked=blocked, awaiting=awaiting, session_enc=session_enc,
+        session_status=session_status, system_on=system_on,
+        scanner_enabled=scanner_enabled, client_online=online,
+        active_group_count=ready_groups, condition_ok=condition_ok,
+        tariff_active=tariff_active,
+    )
+
     lines = [
         "🧪 <b>Skaner testi — sizning holatingiz</b>",
         "",
         f"📱 Akkaunt: {'✅ ulangan' if user_connected(uid) else '❌ ulanmagan'}",
         f"🔐 Sessiya: {'✅ onlayn' if online else '❌ onlayn emas (server ishga tushganini tekshiring)'}",
-        f"📡 Umumiy skaner: {'🟢 yoniq' if get_user_scanner_enabled(uid) else '🔴 oʻchirilgan — menyu tepasidagi 🟢 ▶️ Start ni bosing'}",
-        f"👥 Guruhlaringiz: <b>{len(groups)}</b> ta (ulangan: {ok}, tekshiruvda: {pending}, xato: {errored})",
+        f"📡 Umumiy skaner: {'🟢 yoniq' if scanner_enabled else '🔴 oʻchirilgan — menyu tepasidagi 🟢 ▶️ Start ni bosing'}",
+        f"🧪 Skaner holati: <b>{working_line}</b>",
+        f"👥 Guruhlar: <b>{len(groups)}</b> ta (kuzatuvda: {ready_groups}, to‘xtatilgan: {paused_groups}, tekshiruvda: {pending}, xato: {errored})",
     ]
     if get_match_mode() == "weight":
         own = get_own_score_threshold(uid)
         lines.append(
-            f"🎯 Ball chegarasi: <b>{get_user_score_threshold(uid):g}</b>"
+            f"🎯 {condition_text}"
             + (" (o'zingizniki)" if own else " (admin standarti)")
         )
     else:
-        lines.append(
-            f"🔔 Xabar sharti: kamida <b>{get_user_match_count(uid)}</b> ta kalit"
-        )
-    if get_setting("is_active") != "1":
+        lines.append(f"🔔 Xabar sharti: {condition_text}")
+    if not system_on:
         lines.append("⚠️ Tizim admin tomonidan to'xtatilgan.")
-    lines += ["", subscription_text(get_user(uid))]
+    user_row = get_user(uid)
+    lines += ["", subscription_text(user_row)]
+    if user_row and not user_row[3] and not tariff_active:
+        lines.append(_inactive_tariff_scan_note())
     return "\n".join(lines)
 
 
@@ -2034,10 +2192,13 @@ def _user_threshold_keyboard(uid: int) -> InlineKeyboardMarkup:
 def _threshold_advice(uid: int) -> str:
     """Chegara nimani o'zgartirishini oddiy tilda tushuntiradi."""
     return (
-        "Chegara qancha <b>past</b> bo'lsa — shuncha ko'p xabar keladi "
-        "(lekin keraksizlari ham).\n"
+        "Chegara qancha <b>past</b> bo'lsa — shuncha ko'p xabar matn "
+        "filtridan o'tishi mumkin (lekin keraksizlari ham).\n"
         "Qancha <b>yuqori</b> bo'lsa — kamroq xabar o‘tadi, "
         "lekin ba'zi mijozlar o'tkazib yuborilishi mumkin.\n\n"
+        "Bu filtr natijasi bildirishnoma yetkazilishini kafolatlamaydi; "
+        "sessiya, Start, tizim va faol guruh ham kerak. Tarif tugasa "
+        "filtrlash davom etadi, ammo faqat umumiy xabar yuborishga uriniladi.\n\n"
         "Maslahat: boshlanishiga <b>1.75</b>, shovqin ko'p bo'lsa "
         "— <b>2.5</b>."
     )
@@ -2065,9 +2226,10 @@ async def user_ask_match_count(message: types.Message, state: FSMContext):
         )
         return
     await message.answer(
-        f"🔔 <b>Sizning xabar shartingiz:</b> xabarda kamida "
-        f"<b>{get_user_match_count(uid)}</b> ta kalit so'z topilsa "
-        "sizga xabar keladi.\n\n"
+        f"🔔 <b>Sizning xabar shartingiz:</b> matn kamida "
+        f"<b>{get_user_match_count(uid)}</b> ta kalit so'zga mos kelsa "
+        "kalit filtri o'tadi. Bu o'zi bildirishnoma kelishini "
+        "kafolatlamaydi; qolgan skaner holatlari ham tayyor bo'lishi kerak.\n\n"
         "Yangi sonni tugmadan tanlang yoki raqam yozib yuboring "
         "(masalan: 2). Bu faqat <b>sizga</b> ta'sir qiladi.",
         parse_mode="HTML",
@@ -2133,8 +2295,10 @@ async def _apply_user_match_count(message: types.Message, state: FSMContext,
         notes.append(warn)
     note = ("\n\n" + "\n\n".join(notes)) if notes else ""
     await message.answer(
-        f"✅ Sizning shartingiz o'rnatildi: kamida <b>{value}</b> ta "
-        f"kalit so'z topilsa xabar keladi.{note}",
+        f"✅ Filtr sharti o'rnatildi: kamida <b>{value}</b> ta kalit "
+        f"mos kelishi kerak.{note}\n\nBu faqat matn filtrini sozlaydi; "
+        "sessiya, Start, tizim va guruh holati ham kerak. Tarif tugasa "
+        "mos xabarlarga faqat umumiy bildirishnomaga uriniladi.",
         parse_mode="HTML",
         reply_markup=user_menu_for(uid),
     )
@@ -3498,8 +3662,10 @@ async def admin_list_groups(message: types.Message, state: FSMContext):
     if not groups:
         await message.answer(
             "Sizda hali guruh yo'q. ➕ Guruh qo'shish orqali qo'shing.\n\n"
-            "Admin ham o'z akkaunti bilan skanerlaydi — guruhni qo'shsangiz, "
-            "topilgan xabarlar shu chatga keladi.",
+            "Admin ham o'z akkaunti bilan skanerlaydi. Guruh kuzatuvga "
+            "tayyor bo'lsa, umumiy tizim va shaxsiy Start yoqilgan, filtrga "
+            "mos xabar topilgan taqdirda bildirishnoma shu chatga yuborishga "
+            "uriniladi.",
             reply_markup=main_menu(admin=True),
         )
         return
@@ -4184,6 +4350,7 @@ def _admin_user_card_text(row) -> str:
      session_enc, pending_enc, awaiting, session_status, _warn,
      last_found, scanner_enabled) = row
     now = int(time.time())
+    tariff_active = _tariff_active_for_scan(uid, expires)
     groups = get_user_groups(uid)
     ok_groups = [g for g in groups if g[6] == "ok"]
     pending_groups = [g for g in groups if g[6] == "pending"]
@@ -4198,7 +4365,9 @@ def _admin_user_card_text(row) -> str:
 
     if blocked:
         tariff_line = "⛔ Bloklangan"
-    elif expires and expires > now:
+    elif is_admin(uid):
+        tariff_line = "👑 Admin — tarif talab qilinmaydi"
+    elif tariff_active:
         days = (expires - now + 86399) // 86400
         tariff_line = (
             f"✅ Faol — {format_date(expires)} gacha ({days} kun qoldi)"
@@ -4217,45 +4386,15 @@ def _admin_user_card_text(row) -> str:
         session_line = "❌ Telegram akkaunt ulanmagan"
 
     keywords = get_keywords()
-    required = get_user_match_count(uid)
-    if not keywords:
-        condition_line = "❌ Kalit so'zlar kiritilmagan"
-        condition_ok = False
-    elif get_match_mode() == "weight":
-        condition_line = f"✅ Ball chegarasi: {get_user_score_threshold(uid):g} (kalitlar: {len(keywords)} ta)"
-        condition_ok = True
-    elif required > len(keywords):
-        condition_line = (
-            f"⚠️ Kamida {required} ta kalit kerak, lekin kalitlar "
-            f"{len(keywords)} ta — shart bajarilmaydi"
-        )
-        condition_ok = False
-    else:
-        condition_line = (
-            f"✅ Kamida {required} ta kalit topilsa xabar boradi "
-            f"(kalitlar: {len(keywords)} ta)"
-        )
-        condition_ok = True
-
+    condition_ok, condition_line = _scanner_filter_condition(uid, keywords)
     system_on = get_setting("is_active") == "1"
-    if blocked:
-        working_line = "❌ Ishlamaydi — foydalanuvchi bloklangan"
-    elif awaiting or not session_enc:
-        working_line = "❌ Ishlamaydi — akkaunt tasdiqlanmagan/ulanmagan"
-    elif not system_on:
-        working_line = "❌ Ishlamaydi — admin tizimni umumiy to'xtatgan"
-    elif not (expires and expires > now):
-        working_line = "❌ Ishlamaydi — tarif faol emas"
-    elif not scanner_enabled:
-        working_line = "❌ Ishlamaydi — foydalanuvchi umumiy Stop bosgan"
-    elif not client_online:
-        working_line = "⚠️ Ishlamayapti — sessiya clienti hozir offline"
-    elif not any(g[5] == 1 for g in ok_groups):
-        working_line = "❌ Ishlamaydi — faol tayyor guruh yo'q"
-    elif not condition_ok:
-        working_line = "❌ Ishlamaydi — xabar sharti bajarilmaydigan holatda"
-    else:
-        working_line = "✅ Sozlamalar tayyor, sessiya ulangan"
+    working_line = _scanner_working_line(
+        blocked=bool(blocked), awaiting=bool(awaiting), session_enc=session_enc,
+        session_status=session_status, system_on=system_on,
+        scanner_enabled=bool(scanner_enabled), client_online=client_online,
+        active_group_count=sum(1 for g in ok_groups if g[5] == 1),
+        condition_ok=condition_ok, tariff_active=tariff_active,
+    )
 
     last_found_text = (
         time.strftime("%d.%m.%Y %H:%M", time.localtime(last_found))
@@ -4279,7 +4418,9 @@ def _admin_user_card_text(row) -> str:
         f"🔐 Sessiya: {session_line}\n"
         f"📡 Foydalanuvchi skaneri: {'🟢 Start holatida' if scanner_enabled else '🔴 Stop holatida'}\n"
         f"⚙️ Umumiy tizim: {'✅ yoniq' if system_on else '⏸ admin toʻxtatgan'}\n"
-        f"🧪 Skaner holati: <b>{working_line}</b>\n\n"
+        f"🧪 Skaner holati: <b>{working_line}</b>\n"
+        + (_inactive_tariff_scan_note() + "\n" if not blocked and not tariff_active else "")
+        + "\n"
         f"🔔 Xabar sharti: {condition_line}\n"
         f"🔑 Kalit so'zlar: {len(get_keywords())} ta\n\n"
         f"👥 <b>Guruhlari: {len(groups)} ta</b> "
@@ -5249,16 +5390,44 @@ def scanner_status_text() -> str:
             "tushganini tekshiring)"
         )
 
+    keywords = get_keywords()
+    match_mode = get_match_mode()
+    if not keywords:
+        filter_line = "⚠️ Filtr ishlamaydi — kalit so'zlar kiritilmagan"
+    elif match_mode == "weight":
+        threshold = get_score_threshold()
+        positive_ceiling = sum(
+            max(0.0, float(weight))
+            for _word, weight, _strict in get_keywords_weighted()
+        )
+        filter_line = f"🔔 Standart ball chegarasi: <b>{threshold:g}</b>"
+        if threshold > positive_ceiling:
+            filter_line += (
+                f" — ⚠️ ijobiy kalitlarning eng yuqori jami {positive_ceiling:g}; "
+                "shartdan xabar o'ta olmaydi"
+            )
+        else:
+            filter_line += f" (ijobiy kalitlarning yuqori chegarasi: {positive_ceiling:g})"
+    else:
+        required = get_match_count()
+        if required > len(keywords):
+            filter_line = (
+                f"⚠️ Shart bajarilmaydi: {required} ta kalit kerak, "
+                f"ro'yxatda esa {len(keywords)} ta"
+            )
+        else:
+            filter_line = (
+                f"🔔 Shart: kamida <b>{required}</b> ta kalit mos kelishi kerak"
+                + ("  ⚠️ yuqori" if required >= TOO_HIGH_COUNT else "")
+            )
+
     lines = [
         "📊 <b>Skaner holati</b>",
         "",
         f"⚙️ Tizim: {'▶️ ishlayapti' if get_setting('is_active') == '1' else '⏸ TOʻXTATILGAN — ▶️ yoqish kerak'}",
         session_line,
-        f"🔑 Kalitlar: <b>{len(get_keywords())}</b> ta",
-        (f"🔔 Standart ball chegarasi: <b>{get_score_threshold():g}</b>"
-         if get_match_mode() == "weight" else
-         f"🔔 Shart: kamida <b>{get_match_count()}</b> ta kalit topilsa"
-         + ("  ⚠️ yuqori" if get_match_count() >= TOO_HIGH_COUNT else "")),
+        f"🔑 Kalitlar: <b>{len(keywords)}</b> ta",
+        filter_line,
         f"👥 Sozlamada faol guruhlar: <b>{len(active)}</b> ta",
     ]
     if pending:
@@ -5273,8 +5442,12 @@ def scanner_status_text() -> str:
         lines.append("📭 Faol guruh yo'q — guruh ulanganini tekshiring")
     lines += [
         "",
-        "📬 Mos xabar bildirishnomasi guruh egasiga yuboriladi; "
-        "Telegram qabul qilishi va ko‘rsatilishi alohida holatlarga bog‘liq.",
+        "ℹ️ Bu umumiy ko‘rinish; har bir foydalanuvchida Start, ishlayotgan "
+        "sessiya, kuzatuvdagi faol guruh va mos filtr sharti ham kerak.",
+        "💳 Tarif tugashi skanerni to‘xtatmaydi: mos topilma uchun faqat "
+        "umumiy bildirishnoma yuborishga uriniladi, mijoz tafsilotlari yashiriladi.",
+        "📬 Bildirishnoma guruh egasiga yuboriladi; Bot API/Telegram yetkazishi "
+        "alohida va kafolatlanmaydi.",
     ]
     return "\n".join(lines)
 
@@ -5285,8 +5458,9 @@ async def scan_test_start(message: types.Message, state: FSMContext):
     await message.answer(
         scanner_status_text()
         + "\n\n🧪 <b>Test:</b> endi namuna xabar yozib yuboring — "
-        "kalitlarga tekshirib, skaner xabar berardimi yoki yo'qmi, "
-        "sababi bilan aytaman.\n\nBekor qilish: /cancel",
+        "filtr bosqichlarini tekshirib, mos yoki mos emasligini sabab bilan "
+        "ko'rsataman. Bu real guruhdagi yetkazilishni kafolatlamaydi."
+        "\n\nBekor qilish: /cancel",
         parse_mode="HTML",
     )
 
@@ -5317,7 +5491,12 @@ async def toggle_system(message: types.Message, state: FSMContext):
     if new_status == "0":
         head = "⏸ <b>Butun tizim to'xtatildi</b> — hech kimga xabar bormaydi."
     else:
-        head = "▶️ <b>Tizim ishga tushdi</b> — skanerlari yoniq guruhlar ishlaydi."
+        head = (
+            "▶️ <b>Umumiy tizim yoqildi.</b> Bu xabar kelishini o'zi kafolatlamaydi."
+            "\n\nHar bir foydalanuvchida Start, ishlayotgan sessiya, kuzatuvdagi "
+            "faol guruh va mos filtr sharti ham kerak. Tarif tugasa skaner "
+            "to'xtamaydi; faqat umumiy bildirishnomaga urinadi."
+        )
     # Eslatma: bu umumiy o'chirgich. Adminning SHAXSIY skaneri
     # 📱 Akkaunt holati ichidan boshqariladi (u alohida holat).
     await message.answer(

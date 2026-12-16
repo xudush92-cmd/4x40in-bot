@@ -765,7 +765,11 @@ def _group_filter_stop_reason(verdict) -> str:
     if stage == "system":
         return "system_paused"
     if stage == "tariff":
-        return "subscription_ineligible"
+        return (
+            "account_blocked"
+            if getattr(verdict, "account_blocked", False)
+            else "subscription_ineligible"
+        )
     if stage == "scanner":
         return "scanner_paused"
     if stage == "group":

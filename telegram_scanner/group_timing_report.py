@@ -22,7 +22,7 @@ _BUTTON_OUTCOMES = {
 _SOURCE_CODES = {"push", "shared_push", "fallback_poll", "edit", "other"}
 _FILTER_CODES = {"system", "tariff", "scanner", "group", "emoji", "keywords", "ok", "other"}
 _FILTER_REASONS = {
-    "passed", "system_paused", "subscription_ineligible", "scanner_paused",
+    "passed", "system_paused", "subscription_ineligible", "account_blocked", "scanner_paused",
     "group_not_active", "keywords_not_configured", "match_count_below_required",
     "score_below_threshold", "other_filter_stop", "other",
 }

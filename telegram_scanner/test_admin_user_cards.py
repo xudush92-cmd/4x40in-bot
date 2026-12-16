@@ -38,9 +38,10 @@ class AdminUserCardTests(unittest.IsolatedAsyncioTestCase):
             patch.object(bot, 'get_user_score_threshold', return_value=3.0),
             patch.object(bot, 'get_setting', return_value='1'),
             patch.object(bot, 'get_user_counter', return_value=7),
+            patch.object(bot, 'get_keywords_weighted', return_value=[('kalit', 3.0, 0)]),
             patch('scanner_manager.is_client_online', return_value=True),
         ]
-        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7]:
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], patches[8]:
             return bot._admin_user_card_text(row)
 
     def test_card_stays_under_telegram_limit_with_200_groups_and_untrusted_fields(self):
