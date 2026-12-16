@@ -39,6 +39,7 @@ from telethon.tl.types import (
 )
 
 from config import ADMIN_ID, API_HASH, API_ID, BASE_DIR
+from daily_stats import TASHKENT_TZ, send_due_daily_reports
 from database import (
     get_active_chat_watchers,
     get_all_users_full,
@@ -57,6 +58,7 @@ from database import (
     mark_user_group_error,
     mark_user_group_duplicate,
     mark_warned_today,
+    record_user_filtered_message,
     resolve_user_group,
     set_session_status,
     set_user_last_found,
@@ -98,6 +100,14 @@ _last_group_membership_audit: dict[int, float] = {}
 _resolving_owner_groups: set[int] = set()
 _session_health_states: dict[int, tuple[object, tuple[str, str]]] = {}
 _SESSION_HEALTH_INTERVAL = 15
+
+
+def _record_daily_match(owner_id: int) -> None:
+    """Kunlik statistika xatosi skanerning mavjud bildirishnomasini to'xtatmasin."""
+    try:
+        record_user_filtered_message(owner_id)
+    except Exception:
+        logger.exception("Kunlik statistika yozilmadi owner=%s", owner_id)
 
 
 def _session_health(client) -> tuple[str, str]:
@@ -1099,6 +1109,7 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
                 )
                 return
             increment_user_counter(owner_id, "leads_found")
+            _record_daily_match(owner_id)
             set_user_last_found(owner_id)
             increment_counter("leads_found")
             if await _send_notification(text, markup):
@@ -1206,6 +1217,7 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
 
         # Bildirishnoma FAQAT guruh egasiga yuboriladi (chat_id=owner_id)
         increment_user_counter(owner_id, "leads_found")
+        _record_daily_match(owner_id)
         set_user_last_found(owner_id)
         increment_counter("leads_found")
         if await _send_notification(text, markup):
@@ -2342,6 +2354,18 @@ async def _expiry_warning_loop(bot_send=send_to_bot_api):
         await asyncio.sleep(3600)
 
 
+async def _daily_report_loop(bot_send=send_to_bot_api):
+    """Har kuni 21:00 Asia/Tashkent'dan keyingi hisobotlarni yetkazadi."""
+    while True:
+        try:
+            await send_due_daily_reports(
+                bot_send, now=datetime.datetime.now(TASHKENT_TZ)
+            )
+        except Exception:
+            logger.exception("Kunlik statistika hisoboti siklida xato")
+        await asyncio.sleep(60)
+
+
 _background_started = False
 
 
@@ -2360,6 +2384,7 @@ def start_background() -> None:
     logger.info("Sessiya manageri ishga tushdi...")
     _tasks.append(asyncio.create_task(_sync_loop()))
     _tasks.append(asyncio.create_task(_expiry_warning_loop()))
+    _tasks.append(asyncio.create_task(_daily_report_loop()))
     _tasks.append(asyncio.create_task(_event_loop_lag_loop()))
     _tasks.append(asyncio.create_task(_session_health_loop()))
     _tasks.append(asyncio.create_task(_poll_supervisor()))

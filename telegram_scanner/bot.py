@@ -82,6 +82,7 @@ from database import (
     upsert_user,
 )
 import feedback as fb
+import daily_stats
 import logbuffer
 import review  # eski nazorat slaydini yangilanishda o'chirish uchun
 
@@ -271,6 +272,7 @@ def user_menu_keyboard(connected: bool = True, scanner_enabled: bool = True):
     if not connected:
         return [
             [KeyboardButton(text=BTN_LOGIN)],
+            [KeyboardButton(text=BTN_STATS)],
         ]
     toggle = BTN_SCAN_PAUSE if scanner_enabled else BTN_SCAN_RESUME
     return [
@@ -1673,25 +1675,46 @@ async def user_group_recheck(callback: types.CallbackQuery):
 
 
 # --- Foydalanuvchi: statistika (faqat o'ziniki) + yordam ---
+def _self_stats_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="📅 Bugun", callback_data="ustats:today"),
+            InlineKeyboardButton(text="🗓 Shu oy", callback_data="ustats:monthly"),
+        ],
+        [InlineKeyboardButton(text="📊 To'liq", callback_data="ustats:summary")],
+        [_close_button()],
+    ])
+
+
 @dp.message(NotAdminFilter(), F.text == BTN_STATS)
 async def user_stats(message: types.Message, state: FSMContext):
     await state.clear()
     uid = message.from_user.id
     groups = get_user_groups(uid)
     active_groups = sum(1 for g in groups if g[6] == "ok" and g[5] == 1)
-    row = get_user_full(uid)
-    last_found = (
-        time.strftime("%d.%m.%Y %H:%M", time.localtime(row[13]))
-        if row and row[13] else "hali yo'q"
+    text = daily_stats.build_user_stats_text(uid)
+    text += (
+        f"\n\n👥 Guruhlaringiz: <b>{len(groups)}</b> ta "
+        f"(faol: {active_groups} ta)"
     )
     await message.answer(
-        "📊 <b>Sizning statistikangiz</b>\n\n"
-        f"👥 Guruhlaringiz: <b>{len(groups)}</b> ta (faol: {active_groups} ta)\n"
-        f"🚖 Filtrdan o‘tgan xabarlar (jami): <b>{get_user_counter(uid, 'leads_found')}</b> ta\n"
-        f"🕐 Oxirgi topilgan: {last_found}\n\n"
-        + subscription_text(get_user(uid)),
+        text,
         parse_mode="HTML",
-        reply_markup=user_menu_for(uid),
+        reply_markup=_self_stats_keyboard(),
+    )
+
+
+@dp.callback_query(NotAdminFilter(), F.data.startswith("ustats:"))
+async def user_stats_period(callback: types.CallbackQuery):
+    """Foydalanuvchi faqat callback yuborgan o'z akkaunti statistikasini ko'radi."""
+    period = callback.data.split(":", 1)[1]
+    if period not in {"today", "monthly", "summary"}:
+        await callback.answer("Noto'g'ri davr.", show_alert=True)
+        return
+    await _answer_quietly(callback)
+    text = daily_stats.build_user_stats_text(callback.from_user.id, period=period)
+    await _edit_quietly(
+        callback.message, text, parse_mode="HTML", reply_markup=_self_stats_keyboard()
     )
 
 
@@ -4994,6 +5017,7 @@ def _admin_stats_text() -> str:
         f"🚖 Filtrdan o‘tgan xabarlar (jami): <b>{get_counter('leads_found')}</b> ta\n"
         f"📨 Telegram qabul qilgan bildirishnomalar: <b>{get_counter('notifications_sent')}</b> ta\n"
         + _feedback_stats_line()
+        + daily_stats.build_admin_overview_lines()
         + f"\n🔑 Kalitlar: <b>{len(get_keywords())}</b> ta\n"
         f"👥 Sozlamada faol guruhlar: <b>{active_groups}</b> / {len(groups)} ta\n"
         f"⚙️ Tizim: {'▶️ ishlayapti' if get_setting('is_active') == '1' else '⏸ toʻxtatilgan'}"
@@ -5001,8 +5025,12 @@ def _admin_stats_text() -> str:
 
 
 def _admin_stats_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="👤 Foydalanuvchilar kesimida",
+            callback_data="dstats:users:0",
+        )],
+        [InlineKeyboardButton(
             text="🔍 So'zlar tahlili (fikr-mulohaza)",
             callback_data="wstats",
         )],
@@ -5016,6 +5044,161 @@ async def show_stats(message: types.Message, state: FSMContext):
     await message.answer(
         _admin_stats_text(),
         parse_mode="HTML",
+        reply_markup=_admin_stats_kb(),
+    )
+
+
+ADMIN_STATS_USERS_PAGE_SIZE = 8
+
+
+def _admin_stats_users_page(page: int = 0):
+    users = [row for row in get_all_users_full() if row[0] != ADMIN_ID]
+    total = len(users)
+    pages = max(1, (total + ADMIN_STATS_USERS_PAGE_SIZE - 1) // ADMIN_STATS_USERS_PAGE_SIZE)
+    page = min(max(0, page), pages - 1)
+    start = page * ADMIN_STATS_USERS_PAGE_SIZE
+    lines = [
+        "👤 <b>Foydalanuvchi statistikasi</b>",
+        f"Jami: <b>{total}</b> ta · sahifa {page + 1}/{pages}",
+        "Statistikani ochish uchun foydalanuvchini tanlang:",
+    ]
+    rows = []
+    for user in users[start:start + ADMIN_STATS_USERS_PAGE_SIZE]:
+        uid = int(user[0])
+        name = _short_text(user[6] or user[1] or "Nomsiz", 28)
+        label = f"{name} · {uid}"
+        rows.append([InlineKeyboardButton(
+            text=label[:64], callback_data=f"dstats:user:{uid}"
+        )])
+    if not users:
+        lines.append("\nHozircha foydalanuvchilar yo'q.")
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(
+            text="◀️", callback_data=f"dstats:users:{page - 1}"
+        ))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton(
+            text="▶️", callback_data=f"dstats:users:{page + 1}"
+        ))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton(
+        text="📊 Umumiy statistika", callback_data="dstats:overview"
+    )])
+    rows.append([_close_button()])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _admin_stats_user_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="📅 Bugun", callback_data=f"dstats:period:{user_id}:today"
+            ),
+            InlineKeyboardButton(
+                text="🗓 Shu oy", callback_data=f"dstats:period:{user_id}:monthly"
+            ),
+        ],
+        [InlineKeyboardButton(
+            text="📊 To'liq", callback_data=f"dstats:period:{user_id}:summary"
+        )],
+        [
+            InlineKeyboardButton(
+                text="◀️ Foydalanuvchilar", callback_data="dstats:users:0"
+            ),
+            InlineKeyboardButton(
+                text="📈 Umumiy", callback_data="dstats:overview"
+            ),
+        ],
+        [_close_button()],
+    ])
+
+
+def _admin_stats_user_text(user_id: int, period: str = "summary") -> str | None:
+    row = get_user_full(user_id)
+    if not row:
+        return None
+    name = _short_text(row[6] or row[1] or "Nomsiz", 64)
+    return (
+        f"👤 <b>{html.escape(name)}</b> · <code>{user_id}</code>\n\n"
+        + daily_stats.build_user_stats_text(
+            user_id, period=period, title="📊 Foydalanuvchi statistikasi"
+        )
+    )
+
+
+@dp.callback_query(AdminFilter(), F.data.startswith("dstats:users:"))
+async def admin_stats_users_callback(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo'q.", show_alert=True)
+        return
+    try:
+        page = max(0, int(callback.data.rsplit(":", 1)[1]))
+    except (ValueError, IndexError):
+        await callback.answer("Xato sahifa.", show_alert=True)
+        return
+    await _answer_quietly(callback)
+    text, markup = _admin_stats_users_page(page)
+    await _edit_quietly(
+        callback.message, text, parse_mode="HTML", reply_markup=markup
+    )
+
+
+@dp.callback_query(AdminFilter(), F.data.startswith("dstats:user:"))
+async def admin_stats_user_callback(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo'q.", show_alert=True)
+        return
+    try:
+        user_id = int(callback.data.rsplit(":", 1)[1])
+    except (ValueError, IndexError):
+        await callback.answer("Xato foydalanuvchi.", show_alert=True)
+        return
+    text = _admin_stats_user_text(user_id)
+    if text is None:
+        await callback.answer("Foydalanuvchi topilmadi.", show_alert=True)
+        return
+    await _answer_quietly(callback)
+    await _edit_quietly(
+        callback.message, text, parse_mode="HTML",
+        reply_markup=_admin_stats_user_keyboard(user_id),
+    )
+
+
+@dp.callback_query(AdminFilter(), F.data.startswith("dstats:period:"))
+async def admin_stats_period_callback(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo'q.", show_alert=True)
+        return
+    try:
+        _prefix, _period_tag, user_id_text, period = callback.data.split(":")
+        user_id = int(user_id_text)
+    except (ValueError, IndexError):
+        await callback.answer("Xato statistika so'rovi.", show_alert=True)
+        return
+    if period not in {"today", "monthly", "summary"}:
+        await callback.answer("Noto'g'ri davr.", show_alert=True)
+        return
+    text = _admin_stats_user_text(user_id, period)
+    if text is None:
+        await callback.answer("Foydalanuvchi topilmadi.", show_alert=True)
+        return
+    await _answer_quietly(callback)
+    await _edit_quietly(
+        callback.message, text, parse_mode="HTML",
+        reply_markup=_admin_stats_user_keyboard(user_id),
+    )
+
+
+@dp.callback_query(AdminFilter(), F.data == "dstats:overview")
+async def admin_stats_overview_callback(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo'q.", show_alert=True)
+        return
+    await _answer_quietly(callback)
+    await _edit_quietly(
+        callback.message, _admin_stats_text(), parse_mode="HTML",
         reply_markup=_admin_stats_kb(),
     )
 
