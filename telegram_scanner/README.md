@@ -115,17 +115,27 @@ to'xtab qolmasligi uchun Always On / Reserved VM kerak bo'lishi mumkin.
 - **Tarif**: to'lov tizimi yo'q — og'zaki. Admin muddatni qo'lda
   yozadi (yoki 1/7/30/90 tugma); **yangi muddat eskisini bekor
   qiladi** (ustiga qo'shilmaydi). Tugashga 3/2/1 kun qolganda
-  kuniga 1 marta ogohlantirish boradi.
+  kuniga 1 marta ogohlantirish boradi. Muddati tugashi saqlangan sessiyani
+  yoki skanerni o'zi to'xtatmaydi: qolgan Start, sessiya, tizim, guruh va
+  filtr shartlari bajarilsa, mos xabar uchun faqat umumiy bildirishnoma
+  yuborishga uriniladi; mijoz tafsilotlari yashiriladi. Bot API yetkazishi
+  alohida va kafolatlanmaydi.
 - Sessiyalar `SESSION_ENCRYPTION_KEY` bilan shifrlanadi (serverda
   alohida maxfiy kalit qo'ying).
-- **Filtr zanjiri** (`filters.py` — skaner ham, test ham AYNAN shu
-  kodni ishlatadi), 5 bosqich:
+- **Filtr zanjiri** (`filters.py`), 5 bosqich. Production skaner va
+  namuna testi bir xil `evaluate()` zanjirini `allow_inactive_subscription=True`
+  bilan ishlatadi; test esa aniq xabar guruhini tekshirmaydi (`check_group=False`):
   1. Tizim (admin) to'xtatmaganmi;
-  2. Tarif faolmi / bloklanmaganmi (admin bundan mustasno);
+  2. Hisob bloklanmaganmi; tarif faolligi bildirishnoma tafsilotlariga ta'sir qiladi
+     (admin uchun tarif talab qilinmaydi);
   3. Foydalanuvchining umumiy Stop/Start holati;
-  4. Xabar shu foydalanuvchining faol guruhidanmi;
-  5. Kalit so'zlar shartga yetadimi.
-  Emoji va stikerlar sababli alohida blok yoki ball jarimasi yo'q.
+  4. Production xabari shu foydalanuvchining faol guruhidanmi (testda kamida
+     bitta faol guruh borligi tekshiriladi);
+  5. Kalit so'zlar yoki ball shartga yetadimi.
+  Muddati tugagan tarif 2-bosqichda skanerni to'xtatmaydi; keyin qolgan
+  bosqichlar o'tsa, bildirishnoma faqat umumiy bo'ladi. Test matn filtrini
+  ko'rsatadi, lekin haqiqiy guruh a'zoligi yoki Bot API yetkazilishini
+  kafolatlamaydi. Emoji va stikerlar sababli alohida blok yoki ball jarimasi yo'q.
 - **Admin kalitlar tekshiruvi:** bot bilan shaxsiy chatda 🔑 Kalit so'zlar → 🔍 Kalit so'zlar tekshiruvi. Har bir mavjud kalitning o'zi namuna sifatida joriy filtr va admin chegarasi bilan tekshiriladi; barcha natijalar `.txt` faylda yuboriladi. Musbat namuna bilan manfiy kalit birga topilsa, ko'rib chiqish uchun belgilanadi. Bu barcha xabarlar yoki yozilish variantlarini qamrab olmaydi, guruh/sessiya/yetkazishni tekshirmaydi va hech bir kalit yoki vaznni o'zgartirmaydi.
 - **Yangi kalit tekshiruvi:** ball rejimida ➕ So'z qo'shish orqali kiritilganda mavjud va yangi musbat kalitlar namuna qilib sinab ko'riladi. Yangi/o'zgargan kalit bilan bog'liq manfiy moslik topilsa, shaxsiy chatda hisobot va saqlash/bekor qilish tanlovi chiqadi. Ro'yxat yoki chegara tasdiqlashgacha o'zgarsa, qayta tekshirish kerak. Bu cheklangan namunalar bo'lib, barcha xabarlar tekshirilmaydi; import va mavjud kalit vaznini boshqa menyuda o'zgartirishga avtomatik tatbiq qilinmaydi.
 - **Bitta umumiy ro'yxat**: faqat 🔑 Kalit so'zlar bor (admin

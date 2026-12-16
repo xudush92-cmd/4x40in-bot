@@ -18,6 +18,7 @@ os.environ.setdefault('BOT_TOKEN', '1:x')
 import bot
 import database
 import filters
+import matcher
 import scanner_manager as sm
 
 
@@ -25,10 +26,13 @@ class TestStatusText(unittest.TestCase):
     def test_filter_report_does_not_promise_delivery_or_group_check(self):
         verdict = filters.Verdict(ok=True, mode='weight', required=5)
         with patch.object(filters, 'evaluate', return_value=verdict) as evaluate, \
+             patch.object(bot, 'get_user', return_value=(777, 'Admin', None, 0, 0, 0)), \
              patch.object(bot, '_session_block_note', return_value=None), \
              patch.object(bot, '_scan_diag_lines', return_value=[]):
             report = bot.scan_test_report(777, 'namuna')
-        evaluate.assert_called_once_with(777, 'namuna', check_group=False)
+        evaluate.assert_called_once_with(
+            777, 'namuna', check_group=False, allow_inactive_subscription=True
+        )
         self.assertIn('filtrdan O‘TDI', report)
         self.assertIn('Guruhga tegishlilik', report)
         self.assertNotIn('xabar KELADI', report)
@@ -43,16 +47,179 @@ class TestStatusText(unittest.TestCase):
         self.assertNotIn('bildirishnomalar o\'chirilgan', text)
 
     def test_account_and_scanner_status_show_weight_mode(self):
-        row = (777, 'Ali', None, 0, 0, 0, 'Ali', None, 'session', None, 0, 'ok', None, 0, 1)
+        uid = 777
+        row = (uid, 'Ali', None, 0, 0, 0, 'Ali', None, 'session', None, 0, 'active', None, 0, 1)
+        group = (1, uid, '-1001', -1001, 'Guruh', 1, 'ok', '')
         with patch.object(bot, 'get_user_full', return_value=row), \
+             patch.object(bot, 'get_user_groups', return_value=[group]), \
              patch.object(bot, 'get_match_mode', return_value='weight'), \
              patch.object(bot, 'get_user_score_threshold', return_value=2.5), \
+             patch.object(bot, 'get_keywords_weighted', return_value=[('kerak', 3.0, 0)]), \
              patch.object(bot, 'get_score_threshold', return_value=1.75), \
              patch.object(bot, 'get_all_user_groups', return_value=[]), \
-             patch.object(bot, 'get_keywords', return_value=[]), \
-             patch.object(bot, 'get_setting', return_value='1'):
-            self.assertIn('Ball chegarasi: <b>2.5</b>', bot.account_status_text(777))
+             patch.object(bot, 'get_keywords', return_value=['kerak']), \
+             patch.object(bot, 'get_setting', return_value='1'), \
+             patch('scanner_manager.is_client_online', return_value=True), \
+             patch('scanner_manager.online_user_ids', return_value=[]):
+            self.assertIn('Ball chegarasi: <b>2.5</b>', bot.account_status_text(uid))
             self.assertIn('Standart ball chegarasi: <b>1.75</b>', bot.scanner_status_text())
+
+    def test_expired_tariff_admin_card_reports_generic_alert_not_stopped(self):
+        uid = 101
+        row = (uid, 'Ali', 'ali', 0, 0, 0, 'Ali', '+998901234567',
+               'encrypted', '', 0, 'active', '', 0, 1)
+        group = (1, uid, '-1001', -1001, 'Guruh', 1, 'ok', '')
+        with patch.object(bot, 'get_user_groups', return_value=[group]), \
+             patch.object(bot, 'get_keywords', return_value=['kerak']), \
+             patch.object(bot, 'get_match_mode', return_value='count'), \
+             patch.object(bot, 'get_user_match_count', return_value=1), \
+             patch.object(bot, 'get_setting', return_value='1'), \
+             patch.object(bot, 'get_user_counter', return_value=0), \
+             patch('scanner_manager.is_client_online', return_value=True):
+            text = bot._admin_user_card_text(row)
+        self.assertIn('🟡 Skaner sozlamalari tayyor', text)
+        self.assertIn('faqat umumiy bildirishnoma yuborishga uriniladi', text)
+        self.assertIn('mijoz tafsilotlari yashiriladi', text)
+        self.assertNotIn('Ishlamaydi — tarif faol emas', text)
+
+    def test_expired_tariff_user_status_is_ready_with_redacted_notice(self):
+        uid = 202
+        full_row = (uid, 'Ali', None, 0, 0, 0, 'Ali', None,
+                    'encrypted', '', 0, 'active', '', 0, 1)
+        user_row = (uid, 'Ali', None, 0, 0, 0)
+        group = (1, uid, '-1002', -1002, 'Guruh', 1, 'ok', '')
+        with patch.object(bot, 'get_user_groups', return_value=[group]), \
+             patch.object(bot, 'get_user_full', return_value=full_row), \
+             patch.object(bot, 'get_user', return_value=user_row), \
+             patch.object(bot, 'user_connected', return_value=True), \
+             patch.object(bot, 'get_user_scanner_enabled', return_value=True), \
+             patch.object(bot, 'get_keywords', return_value=['kerak']), \
+             patch.object(bot, 'get_match_mode', return_value='count'), \
+             patch.object(bot, 'get_user_match_count', return_value=1), \
+             patch.object(bot, 'get_setting', return_value='1'), \
+             patch('scanner_manager.is_client_online', return_value=True):
+            text = bot._user_scan_status_text(uid)
+        self.assertIn('🟡 Skaner sozlamalari tayyor', text)
+        self.assertIn('Tarif: ❌ faol emas', text)
+        self.assertIn('mijoz tafsilotlari yashiriladi', text)
+        self.assertNotIn('Ishlamaydi — tarif faol emas', text)
+
+    def test_other_scan_gates_still_override_expired_tariff(self):
+        line = bot._scanner_working_line(
+            blocked=False, awaiting=False, session_enc='encrypted',
+            session_status='active', system_on=True, scanner_enabled=False,
+            client_online=True, active_group_count=1, condition_ok=True,
+            tariff_active=False,
+        )
+        self.assertIn('Stop bosgan', line)
+        self.assertNotIn('umumiy bildirishnoma', line)
+
+    def test_readiness_status_covers_each_real_scan_gate(self):
+        ready = {
+            'blocked': False, 'awaiting': False, 'session_enc': 'encrypted',
+            'session_status': 'active', 'system_on': True, 'scanner_enabled': True,
+            'client_online': True, 'active_group_count': 1,
+            'condition_ok': True, 'tariff_active': False,
+        }
+        cases = [
+            ({'system_on': False}, 'admin tizimni umumiy o‘chirgan'),
+            ({'blocked': True}, 'foydalanuvchi bloklangan'),
+            ({'awaiting': True}, 'admin tasdig‘ini kutmoqda'),
+            ({'session_enc': None}, 'Telegram akkaunt ulanmagan'),
+            ({'session_status': 'invalid'}, 'sessiyani bekor qilgan'),
+            ({'session_status': 'mismatch'}, 'boshqa akkauntga tegishli'),
+            ({'scanner_enabled': False}, 'Stop bosgan'),
+            ({'client_online': False}, 'sessiya clienti offline'),
+            ({'active_group_count': 0}, 'kuzatuvga tayyor guruh yo‘q'),
+            ({'condition_ok': False}, 'kalit/ball shartidan xabar o‘ta olmaydi'),
+        ]
+        for changes, expected in cases:
+            with self.subTest(changes=changes):
+                state = {**ready, **changes}
+                self.assertIn(expected, bot._scanner_working_line(**state))
+
+    def test_impossible_keyword_and_weight_thresholds_are_not_reported_ready(self):
+        with patch.object(bot, 'get_keywords', return_value=['bitta']), \
+             patch.object(bot, 'get_match_mode', return_value='count'), \
+             patch.object(bot, 'get_user_match_count', return_value=2):
+            count_ok, count_text = bot._scanner_filter_condition(101)
+        self.assertFalse(count_ok)
+        self.assertIn('shart bajarilmaydi', count_text)
+
+        with patch.object(bot, 'get_keywords', return_value=['bitta']), \
+             patch.object(bot, 'get_match_mode', return_value='weight'), \
+             patch.object(bot, 'get_user_score_threshold', return_value=3.0), \
+             patch.object(bot, 'get_keywords_weighted', return_value=[('bitta', 2.0, 0)]):
+            weight_ok, weight_text = bot._scanner_filter_condition(101)
+        self.assertFalse(weight_ok)
+        self.assertIn('xabar o‘ta olmaydi', weight_text)
+
+    def test_weighted_ceiling_is_a_safe_bound_for_matcher_scores(self):
+        entries = [
+            ('mashina', 2.0, 0),
+            ('kerak', 1.5, 0),
+            ('mashina kerak', 3.0, 0),
+            ('haydovchi', -4.0, 0),
+        ]
+        positive_ceiling = sum(max(0.0, weight) for _, weight, _ in entries)
+        for sample in (
+            'mashina kerak',
+            'mashina kerak haydovchi',
+            'mashina kerak, mashina kerak',
+            'oddiy matn',
+        ):
+            with self.subTest(sample=sample):
+                self.assertLessEqual(
+                    matcher.score_text(sample, entries).score, positive_ceiling
+                )
+
+        keywords = [word for word, _weight, _strict in entries]
+        with patch.object(bot, 'get_keywords', return_value=keywords), \
+             patch.object(bot, 'get_match_mode', return_value='weight'), \
+             patch.object(bot, 'get_keywords_weighted', return_value=entries), \
+             patch.object(bot, 'get_user_score_threshold', return_value=positive_ceiling):
+            possible, _ = bot._scanner_filter_condition(101)
+        self.assertTrue(possible)
+
+        with patch.object(bot, 'get_keywords', return_value=keywords), \
+             patch.object(bot, 'get_match_mode', return_value='weight'), \
+             patch.object(bot, 'get_keywords_weighted', return_value=entries), \
+             patch.object(bot, 'get_user_score_threshold', return_value=positive_ceiling + 0.01):
+            impossible, reason = bot._scanner_filter_condition(101)
+        self.assertFalse(impossible)
+        self.assertIn('eng yuqori jami <b>6.5</b>', reason)
+
+    def test_global_status_warns_when_default_filter_is_impossible(self):
+        with patch.object(bot, 'get_all_user_groups', return_value=[]), \
+             patch.object(bot, 'get_keywords', return_value=['bitta']), \
+             patch.object(bot, 'get_match_mode', return_value='count'), \
+             patch.object(bot, 'get_match_count', return_value=2), \
+             patch.object(bot, 'get_setting', return_value='1'), \
+             patch('scanner_manager.online_user_ids', return_value=[]):
+            text = bot.scanner_status_text()
+        self.assertIn('Shart bajarilmaydi: 2 ta kalit kerak', text)
+
+    def test_group_diagnostics_distinguish_blocked_account_from_expired_tariff(self):
+        blocked = filters.Verdict(ok=False, stage='tariff', account_blocked=True)
+        expired = filters.Verdict(ok=False, stage='tariff')
+        self.assertEqual(sm._group_filter_stop_reason(blocked), 'account_blocked')
+        self.assertEqual(sm._group_filter_stop_reason(expired), 'subscription_ineligible')
+
+    def test_scan_report_uses_inactive_tariff_scan_path_and_explains_redaction(self):
+        uid = 303
+        expired_user = (uid, 'Ali', None, 0, 0, 0)
+        verdict = filters.Verdict(ok=True, mode='count', required=1, tariff_active=False)
+        with patch.object(filters, 'evaluate', return_value=verdict) as evaluate, \
+             patch.object(bot, 'get_user', return_value=expired_user), \
+             patch.object(bot, '_session_block_note', return_value=None), \
+             patch.object(bot, '_scan_diag_lines', return_value=[]):
+            report = bot.scan_test_report(uid, 'namuna')
+        evaluate.assert_called_once_with(
+            uid, 'namuna', check_group=False, allow_inactive_subscription=True
+        )
+        self.assertIn('filtrdan O‘TDI', report)
+        self.assertIn('mijoz tafsilotlari yashiriladi', report)
+        self.assertIn('Yetkazilishi Telegram/Bot API ga bog‘liq', report)
 
 
 class TestWarningDelivery(unittest.IsolatedAsyncioTestCase):
@@ -153,7 +320,7 @@ class TestWarningDelivery(unittest.IsolatedAsyncioTestCase):
         text = message.answer.await_args.args[0]
         self.assertIn('sozlamasi yoqildi', text)
         self.assertNotIn('yana kuzatiladi', text)
-        self.assertIn('tarif faol', text)
+        self.assertIn('Tarif faol bo\'lmasa', text)
 
     async def test_dialog_auth_failure_refreshes_login_menu(self):
         message = SimpleNamespace(answer=AsyncMock())
