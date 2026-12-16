@@ -94,9 +94,12 @@ async def _post(session, url, payload) -> tuple[int | None, str]:
 def _is_transient(status: int | None) -> bool:
     return status is None or status == 429 or status >= 500
 
-# O'zbekiston telefon raqamini topish uchun regex
+# O'zbekiston raqami: 94 111 22 33, +998 94 111 22 33,
+# yoki trunk prefiksi bilan 8 94 111 22 33. Raqamli ID ichidan qism
+# mosligini oldini olish uchun ikki tomonda ham raqam chegarasi bor.
 PHONE_REGEX = re.compile(
-    r"(\+?998|8)?[\s\-]?\(?\d{2}\)?[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2}\b"
+    r"(?<!\d)(?:(?:\+?998)[\s().-]*)?(?:8[\s().-]*)?"
+    r"\(?\d{2}\)?[\s().-]*\d{3}[\s().-]*\d{2}[\s().-]*\d{2}(?!\d)"
 )
 
 def build_feedback_row(review_id: int) -> list[dict]:
@@ -248,27 +251,122 @@ def build_message_link(chat, chat_id, message_id) -> str | None:
     return None
 
 
-# Faqat aniq belgilangan User ID: ... ko'rinishi; oddiy raqam yoki telefon emas.
-_TEXT_USER_ID_RE = re.compile(r'(?<!\w)user\s+id\s*:\s*([0-9]{5,15})(?![\w\d])', re.IGNORECASE)
+# Matndagi Telegram ID'larni telefon raqam deb noto'g'ri tanimaslik uchun.
+_TEXT_USER_ID_RE = re.compile(
+    r"(?<!\w)(?:(?:telegram|tg)\s+)?(?:user\s+)?id\s*[:#]?\s*"
+    r"([0-9]{5,15})(?!\w)",
+    re.IGNORECASE,
+)
 
 
 def _text_user_id_matches(raw_text: str):
     return list(_TEXT_USER_ID_RE.finditer(raw_text or ""))
 
 
-def find_phone_text(raw_text: str, sender=None) -> str:
-    """Telefonni matndan yoki egaga ko'rinadigan sender profilidan topadi."""
+def normalize_phone_number(value: str | int | None) -> str | None:
+    """Telefonni qo'ng'iroqqa qulay xalqaro ko'rinishga keltiradi.
+
+    9 xonali O'zbekiston raqamiga +998 qo'shiladi; 8 bilan yozilgan ichki
+    trunk prefiksi olib tashlanadi. Ajratkichlar (bo'shliq, qavs, tire) yo'qoladi.
+    """
+    if value is None:
+        return None
+    raw = str(value).strip()
+    digits = re.sub(r"\D", "", raw)
+    if not digits:
+        return None
+    if raw.startswith("+") and 8 <= len(digits) <= 15:
+        return f"+{digits}"
+    if len(digits) == 9:
+        return f"+998{digits}"
+    if len(digits) == 10 and digits.startswith("8"):
+        return f"+998{digits[1:]}"
+    if len(digits) == 12 and digits.startswith("998"):
+        return f"+{digits}"
+    # Telegram profilidagi xalqaro raqam ba'zan '+' belgisiz keladi.
+    if 10 <= len(digits) <= 15:
+        return f"+{digits}"
+    return None
+
+
+def find_text_phone(raw_text: str) -> str | None:
+    """Faqat xabarning ko'rinadigan matnidagi telefonni topadi."""
     text = raw_text or ""
     id_spans = [match.span(1) for match in _text_user_id_matches(text)]
     for match in PHONE_REGEX.finditer(text):
-        if not any(match.start() < end and match.end() > start for start, end in id_spans):
-            return match.group(0)
-    profile_phone = getattr(sender, "phone", None)
-    if profile_phone:
-        digits = re.sub(r"\D", "", str(profile_phone))
-        if digits:
-            return f"+{digits} (Profil raqami)"
-    return "Matnda ko'rsatilmagan"
+        if any(match.start() < end and match.end() > start for start, end in id_spans):
+            continue
+        phone = normalize_phone_number(match.group(0))
+        if phone:
+            return phone
+    return None
+
+
+def find_profile_phone(sender=None) -> str | None:
+    """Ulangan akkauntga ko'rinadigan yuboruvchi profil raqamini qaytaradi."""
+    return normalize_phone_number(getattr(sender, "phone", None))
+
+
+def find_phone_numbers(raw_text: str, sender=None) -> tuple[str | None, str | None]:
+    """(matndagi raqam, profil raqami); manbalar bir-birini bosmaydi."""
+    return find_text_phone(raw_text), find_profile_phone(sender)
+
+
+def find_phone_text(raw_text: str, sender=None) -> str:
+    """Eski chaqiruvlar uchun moslik qatlami; imkon bo'lsa birinchi raqam."""
+    text_phone, profile_phone = find_phone_numbers(raw_text, sender)
+    return text_phone or profile_phone or "Matnda ko'rsatilmagan"
+
+
+def _notification_phone_lines(
+    phone_text: str | None = None,
+    profile_phone: str | None = None,
+    legacy_phone: str | None = None,
+) -> list[str]:
+    """Mavjud telefonlarni manbasi bilan chiqaradi; bo'sh/duplikat qator yo'q."""
+    if phone_text is None and profile_phone is None:
+        phone_text = legacy_phone
+    text_number = normalize_phone_number(phone_text)
+    profile_number = normalize_phone_number(profile_phone)
+    lines = []
+    if text_number:
+        lines.append(f"💬 <b>Matn:</b> {html.escape(text_number)}")
+    if profile_number and profile_number != text_number:
+        lines.append(f"👤 <b>Profil:</b> {html.escape(profile_number)}")
+    return lines
+
+
+def _notification_sender_lines(
+    sender_name: str | None,
+    username: str | None,
+    profile_link: str | None,
+) -> list[str]:
+    """Ism va username'ni yorliqsiz, alohida qatorlarda ko'rsatadi."""
+    lines = []
+    visible_username = (username or "").strip()
+    if visible_username.lower() in {"yo'q", "yo‘q", "yoʼq"}:
+        visible_username = ""
+    username_link = build_profile_link(visible_username) if visible_username else None
+
+    name = (sender_name or "").strip()
+    if name:
+        escaped_name = html.escape(name)
+        if profile_link and not username_link:
+            link = html.escape(profile_link, quote=True)
+            lines.append(f'👤 <a href="{link}">{escaped_name}</a>')
+        else:
+            lines.append(f"👤 {escaped_name}")
+
+    if visible_username:
+        if not visible_username.startswith("@"):
+            visible_username = "@" + visible_username
+        label = html.escape(visible_username)
+        if username_link:
+            safe_link = html.escape(username_link, quote=True)
+            lines.append(f'<a href="{safe_link}">{label}</a>')
+        else:
+            lines.append(label)
+    return lines
 
 
 def build_protected_notification_markup(
@@ -281,7 +379,7 @@ def build_protected_notification_markup(
     profile_link = build_protected_sender_link(username, user_id)
     if profile_link:
         rows.append([{
-            "text": "👤 Yuboruvchi profilini ochish",
+            "text": "👤 Profilni ochish",
             "url": profile_link,
         }])
     if message_link:
@@ -317,6 +415,8 @@ def build_protected_notification_text(
     username: str | None = None,
     user_id: int | str | None = None,
     phone: str | None = None,
+    phone_text: str | None = None,
+    profile_phone: str | None = None,
     matched_words=None,
     match_mode: str | None = None,
     required_count: int | None = None,
@@ -328,8 +428,9 @@ def build_protected_notification_text(
     """Xom matnsiz, faqat ruxsat etilgan ko'rinadigan ma'lumotli ogohlantirish.
 
     Himoya holati noma'lum bo'lsa ``include_details`` False qoladi va
-    maxfiylik uchun umumiy ogohlantirish yuboriladi. Telefon xabar matnidan yoki faqat egasiga ko'rinadigan profil
-    ma'lumotidan chaqiruvchi tomonidan beriladi.
+    maxfiylik uchun umumiy ogohlantirish yuboriladi. Telefon manbalari
+    chaqiruvchi tomonidan alohida beriladi; xabar matnining o'zi ko'rsatilmaydi.
+    ``phone`` eski chaqiruvlar uchun vaqtinchalik moslik argumentidir.
     """
     esc = html.escape
     include_details = bool(include_details and protected)
@@ -341,63 +442,52 @@ def build_protected_notification_text(
         heading,
         "━━━━━━━━━━━━━━━",
         f"📍 <b>Guruh:</b> {esc(group_title or 'Nomaʼlum guruh')}",
-        "",
     ]
     if include_details:
         safe_username = (username or "").strip()
         profile_link = build_protected_sender_link(safe_username, user_id)
-        lines.append(
-            f"👤 <b>Yuboruvchi:</b> {esc(sender_name or 'Nomaʼlum')}"
+        detail_lines = _notification_sender_lines(
+            sender_name, safe_username, profile_link
         )
-        if user_id is not None:
-            lines.append(f"🆔 <b>Telegram ID:</b> <code>{esc(str(user_id))}</code>")
-        if profile_link and build_profile_link(safe_username):
-            lines.append(
-                f'🔗 <b>Ochiq username:</b> '
-                f'<a href="{esc(profile_link, quote=True)}">'
-                f"{esc('@' + safe_username.lstrip('@'))}</a>"
-            )
-        elif profile_link:
-            lines.append(
-                f'🔗 <a href="{esc(profile_link, quote=True)}">'
-                "Yuboruvchi profilini ochish</a>"
-            )
-        else:
-            lines.append("🔗 <b>Username:</b> ochiq emas")
-        phone_text = phone or "Matnda ko'rsatilmagan"
-        lines.extend(["", f"📞 <b>Telefon:</b> {esc(phone_text)}"])
+        detail_lines.extend(
+            _notification_phone_lines(phone_text, profile_phone, phone)
+        )
+        if detail_lines:
+            lines.extend(["", *detail_lines])
         words = list(dict.fromkeys(str(word) for word in (matched_words or []) if word))
         lines.extend(["", f"🔑 {esc(', '.join(words)) if words else '—'}"])
         lines.extend(_match_condition_lines(match_mode, required_count, score, score_threshold,
                                             positive_weights, negative_weights))
         lines.extend(["", "🔒 Xabar matni himoya sabab ko'rsatilmaydi."])
     else:
-        lines.append(
-            "Xabar matni va yuboruvchi tafsilotlari maxfiylikni saqlash "
-            "uchun ko'rsatilmaydi."
-        )
-    lines.append("")
+        lines.extend([
+            "",
+            "Xabar va profil tafsilotlari maxfiylikni saqlash uchun ko'rsatilmaydi.",
+        ])
     if message_link:
-        lines.append(
+        lines.extend([
+            "",
             f'🔗 <a href="{esc(message_link, quote=True)}">'
-            "Guruhdagi asl xabarni ochish</a>"
-        )
+            "Guruhdagi asl xabarni ochish</a>",
+        ])
     else:
-        lines.append("Guruhni ochib, mos xabarni o'zingiz ko'ring.")
+        lines.extend(["", "Guruhni ochib, mos xabarni o'zingiz ko'ring."])
     return "\n".join(lines)
 
 
 def build_notification_text(
     *,
     group_title: str,
-    sender_name: str,
-    username: str,
-    user_id,
-    phone: str,
+    sender_name: str | None,
+    username: str | None,
+    user_id=None,
     raw_text: str,
     matched_words,
     required_count: int,
     message_link: str | None,
+    phone: str | None = None,
+    phone_text: str | None = None,
+    profile_phone: str | None = None,
     match_mode: str = "count",
     score: float | None = None,
     score_threshold: float | None = None,
@@ -405,53 +495,34 @@ def build_notification_text(
     negative_weights: dict | None = None,
     profile_user_id: int | None = None,
 ) -> str:
-    """Bildirishnoma matni — rejimga mos ball/shart bilan.
+    """Bildirishnoma matni — ixcham format va rejimga mos shart bilan.
 
-    ID havolasi faqat chaqiruvchi uni Telegram foydalanuvchisi deb tasdiqlasa ishlatiladi.
+    Telegram ID matnda ko'rsatilmaydi; tasdiqlangan ID faqat profil havolasi
+    uchun ishlatilishi mumkin. ``phone`` eski chaqiruvlar uchun moslik qatlamidir.
     """
     sep = "━━━━━━━━━━━━━━━"
     esc = html.escape
-
     profile_link = build_protected_sender_link(username, profile_user_id)
-    if profile_link:
-        safe_profile_link = esc(profile_link, quote=True)
-        sender_block = (
-            f'👤 <b>Yuboruvchi:</b> '
-            f'<a href="{safe_profile_link}">{esc(sender_name)}</a>'
-        )
-        if build_profile_link(username):
-            sender_block += f"\n({esc(username)})"
-        profile_line = (
-            f'👉 <a href="{safe_profile_link}">'
-            "Mijoz profiliga o'tish (Lichkasi)</a>"
-        )
-    else:
-        sender_block = f"👤 <b>Yuboruvchi:</b> {esc(sender_name)}"
-        if username and username != "Yo'q":
-            sender_block += f"\n({esc(username)})"
-        profile_line = "💡 (Profil havolasi yo'q — guruhdagi asl xabarni oching)"
+    detail_lines = _notification_sender_lines(sender_name, username, profile_link)
+    detail_lines.extend(_notification_phone_lines(phone_text, profile_phone, phone))
 
     lines = [
         "🚕 <b>YANGI BUYURTMA / MIJOZ TOPILDI!</b>",
         sep,
         f"📍 <b>Guruh:</b> {esc(group_title or 'Nomaʼlum guruh')}",
-        "",
-        sender_block,
-        f"🆔 <b>Telegram ID:</b> <code>{esc(str(user_id)) if user_id is not None else '—'}</code>",
-        "",
-        f"📞 <b>Telefon:</b> {esc(phone)}",
+    ]
+    if detail_lines:
+        lines.extend(["", *detail_lines])
+    lines.extend([
         "",
         "💬 <b>Xabar matni:</b>",
         esc(raw_text or ""),
         "",
         f"🔑 {esc(', '.join(matched_words)) if matched_words else '—'}",
-    ]
+    ])
     lines.extend(_match_condition_lines(match_mode, required_count, score, score_threshold,
                                         positive_weights, negative_weights))
-    lines.extend([
-        sep,
-        profile_line,
-    ])
+    lines.append(sep)
     if message_link:
         lines.append(
             f'🔗 <a href="{esc(message_link, quote=True)}">'

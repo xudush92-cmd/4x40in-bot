@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault("ADMIN_ID", "777")
@@ -17,6 +18,9 @@ from notifier import (  # noqa: E402
     build_protected_sender_link,
     build_protected_notification_markup,
     build_protected_notification_text,
+    find_phone_numbers,
+    find_text_phone,
+    normalize_phone_number,
 )
 
 
@@ -59,16 +63,18 @@ class TestNotificationText(unittest.TestCase):
             include_details=True,
             sender_name="Ali & Vali",
             username="@ali_user",
-            phone="+998901234567",
+            phone_text="+998901234567",
             matched_words=["odam bor", "odam bor"],
         )
         self.assertIn("Ali &amp; Vali", text)
         self.assertIn('href="https://t.me/ali_user"', text)
-        self.assertIn("+998901234567", text)
+        self.assertIn("\n<a href=\"https://t.me/ali_user\">@ali_user</a>", text)
+        self.assertIn("💬 <b>Matn:</b> +998901234567", text)
         self.assertIn("🔑 odam bor", text)
+        self.assertNotIn("Yuboruvchi", text)
+        self.assertNotIn("Telegram ID", text)
+        self.assertNotIn("Telefon:", text)
         self.assertNotIn("Topilgan kalitlar", text)
-        self.assertIn("\n\n📞", text)
-        self.assertIn("\n\n🔑", text)
         self.assertNotIn("Ball:", text)
         self.assertNotIn("Xabar matni:", text)
 
@@ -115,6 +121,7 @@ class TestNotificationText(unittest.TestCase):
         buttons = markup["inline_keyboard"]
         self.assertEqual(len(buttons), 2)
         self.assertEqual(buttons[0][0]["url"], "https://t.me/ali_user")
+        self.assertEqual(buttons[0][0]["text"], "👤 Profilni ochish")
         self.assertEqual(buttons[1][0]["url"], "https://t.me/c/123456/789")
         self.assertTrue(all("callback_data" not in row[0] for row in buttons))
         self.assertIsNone(build_protected_notification_markup(None))
@@ -127,7 +134,8 @@ class TestNotificationText(unittest.TestCase):
             sender_name="Ali",
             user_id=123456789,
         )
-        self.assertIn("Telegram ID:</b> <code>123456789</code>", text)
+        self.assertNotIn("Telegram ID", text)
+        self.assertNotIn("<code>123456789</code>", text)
         self.assertIn('href="tg://user?id=123456789"', text)
         self.assertEqual(
             build_protected_sender_link(None, 123456789),
@@ -161,10 +169,11 @@ class TestNotificationText(unittest.TestCase):
         self.assertIn('>Ali</a>', text)
         self.assertIsNone(build_profile_link("Yo'q"))
 
-    def test_unverified_id_does_not_emit_user_link(self):
+    def test_unverified_id_does_not_emit_user_link_or_id_label(self):
         text = self._build(username="Yo'q", user_id=123)
         self.assertNotIn("tg://user?id=", text)
-        self.assertIn("guruhdagi asl xabarni oching", text)
+        self.assertNotIn("Telegram ID", text)
+        self.assertIn("👤 Ali", text)
         self.assertNotIn("tg://user?id=", self._build(username="Yo'q", profile_user_id=-1))
 
     def test_username_preferred_over_verified_id(self):
@@ -176,9 +185,60 @@ class TestNotificationText(unittest.TestCase):
         text = self._build(raw_text='asl & matn')
         self.assertIn('🔑 mashina, kerak', text)
         self.assertNotIn('Topilgan kalitlar', text)
-        self.assertIn('\n\n👤', text)
-        self.assertIn('\n\n📞', text)
+        self.assertNotIn('Yuboruvchi', text)
+        self.assertNotIn('Telegram ID', text)
+        self.assertNotIn('Telefon:', text)
+        self.assertIn(
+            '👤 Ali\n<a href="https://t.me/alice">@alice</a>',
+            text,
+        )
         self.assertIn('asl &amp; matn', text)
+
+    def test_uzbek_phone_formats_normalize_to_dial_ready_form(self):
+        for value in (
+            "94 111 22 33",
+            "+998 94 111 22 33",
+            "998 (94) 111-22-33",
+            "8 94.111.22.33",
+            "(+998) 94 111-22-33",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(normalize_phone_number(value), "+998941112233")
+        self.assertEqual(find_text_phone("Aloqa: 94 111 22 33"), "+998941112233")
+        self.assertEqual(find_text_phone("Aloqa: 8941112233"), "+998941112233")
+        self.assertEqual(normalize_phone_number("+8 123 456 789"), "+8123456789")
+
+    def test_text_and_visible_profile_phones_are_extracted_independently(self):
+        text_phone, profile_phone = find_phone_numbers(
+            "Aloqa: 94 111 22 33",
+            SimpleNamespace(phone="998 90 123 45 67"),
+        )
+        self.assertEqual(text_phone, "+998941112233")
+        self.assertEqual(profile_phone, "+998901234567")
+
+    def test_distinct_phone_sources_are_both_shown_and_equal_values_are_deduped(self):
+        text = self._build(
+            phone=None,
+            phone_text="94 111 22 33",
+            profile_phone="+998 90 123 45 67",
+        )
+        self.assertIn("💬 <b>Matn:</b> +998941112233", text)
+        self.assertIn("👤 <b>Profil:</b> +998901234567", text)
+        self.assertNotIn("Telefon:", text)
+
+        same = self._build(
+            phone=None,
+            phone_text="94 111 22 33",
+            profile_phone="+998941112233",
+        )
+        self.assertEqual(same.count("<b>Matn:</b>"), 1)
+        self.assertNotIn("<b>Profil:</b>", same)
+
+    def test_phone_rows_are_omitted_when_no_number_exists(self):
+        text = self._build(phone=None, phone_text=None, profile_phone=None)
+        self.assertNotIn("<b>Matn:</b>", text)
+        self.assertNotIn("<b>Profil:</b>", text)
+        self.assertNotIn("Telefon:", text)
 
     def test_count_mode_shows_count_requirement(self):
         text = self._build(match_mode="count", required_count=2)
