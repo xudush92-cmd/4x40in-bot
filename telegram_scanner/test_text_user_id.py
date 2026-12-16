@@ -44,7 +44,7 @@ class TextUserIdTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('123456789', text)
         self.assertNotIn('Matnda yozilgan ID', text)
         self.assertNotIn('Topilgan kalitlar', text)
-        self.assertIn('🔑 kerak', text)
+        self.assertIn('🔑 <b>Kalit so‘zlar:</b> kerak', text)
         self.assertNotIn("Matnda ko&#x27;rsatilmagan", text)
         self.assertNotIn("<b>Matn:</b>", text)
         self.assertFalse(any('tg://user' in b.get('url', '') for row in markup['inline_keyboard'] for b in row))

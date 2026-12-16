@@ -322,18 +322,19 @@ def _notification_phone_lines(
     phone_text: str | None = None,
     profile_phone: str | None = None,
     legacy_phone: str | None = None,
-) -> list[str]:
-    """Mavjud telefonlarni manbasi bilan chiqaradi; bo'sh/duplikat qator yo'q."""
+) -> tuple[list[str], list[str]]:
+    """Matn va profil raqamlarini alohida qaytaradi; bo'sh/duplikat qator yo'q."""
     if phone_text is None and profile_phone is None:
         phone_text = legacy_phone
     text_number = normalize_phone_number(phone_text)
     profile_number = normalize_phone_number(profile_phone)
-    lines = []
+    text_lines = []
+    profile_lines = []
     if text_number:
-        lines.append(f"💬 <b>Matn:</b> {html.escape(text_number)}")
+        text_lines.append(f"💬 <b>Matn:</b> {html.escape(text_number)}")
     if profile_number and profile_number != text_number:
-        lines.append(f"👤 <b>Profil:</b> {html.escape(profile_number)}")
-    return lines
+        profile_lines.append(f"👤 <b>Profil:</b> {html.escape(profile_number)}")
+    return text_lines, profile_lines
 
 
 def _notification_sender_lines(
@@ -449,15 +450,24 @@ def build_protected_notification_text(
         detail_lines = _notification_sender_lines(
             sender_name, safe_username, profile_link
         )
-        detail_lines.extend(
-            _notification_phone_lines(phone_text, profile_phone, phone)
+        text_phone_lines, profile_phone_lines = _notification_phone_lines(
+            phone_text, profile_phone, phone
         )
+        detail_lines.extend(profile_phone_lines)
         if detail_lines:
             lines.extend(["", *detail_lines])
         words = list(dict.fromkeys(str(word) for word in (matched_words or []) if word))
-        lines.extend(["", f"🔑 {esc(', '.join(words)) if words else '—'}"])
-        lines.extend(_match_condition_lines(match_mode, required_count, score, score_threshold,
-                                            positive_weights, negative_weights))
+        lines.extend([
+            "",
+            f"🔑 <b>Kalit so‘zlar:</b> {esc(', '.join(words)) if words else '—'}",
+        ])
+        lines.extend(text_phone_lines)
+        conditions = _match_condition_lines(
+            match_mode, required_count, score, score_threshold,
+            positive_weights, negative_weights,
+        )
+        if conditions:
+            lines.extend(["", *conditions])
         lines.extend(["", "🔒 Xabar matni himoya sabab ko'rsatilmaydi."])
     else:
         lines.extend([
@@ -504,7 +514,10 @@ def build_notification_text(
     esc = html.escape
     profile_link = build_protected_sender_link(username, profile_user_id)
     detail_lines = _notification_sender_lines(sender_name, username, profile_link)
-    detail_lines.extend(_notification_phone_lines(phone_text, profile_phone, phone))
+    text_phone_lines, profile_phone_lines = _notification_phone_lines(
+        phone_text, profile_phone, phone
+    )
+    detail_lines.extend(profile_phone_lines)
 
     lines = [
         "🚕 <b>YANGI BUYURTMA / MIJOZ TOPILDI!</b>",
@@ -518,10 +531,15 @@ def build_notification_text(
         "💬 <b>Xabar matni:</b>",
         esc(raw_text or ""),
         "",
-        f"🔑 {esc(', '.join(matched_words)) if matched_words else '—'}",
+        f"🔑 <b>Kalit so‘zlar:</b> {esc(', '.join(matched_words)) if matched_words else '—'}",
     ])
-    lines.extend(_match_condition_lines(match_mode, required_count, score, score_threshold,
-                                        positive_weights, negative_weights))
+    lines.extend(text_phone_lines)
+    conditions = _match_condition_lines(
+        match_mode, required_count, score, score_threshold,
+        positive_weights, negative_weights,
+    )
+    if conditions:
+        lines.extend(["", *conditions])
     lines.append(sep)
     if message_link:
         lines.append(

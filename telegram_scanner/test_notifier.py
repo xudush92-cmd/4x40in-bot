@@ -64,13 +64,19 @@ class TestNotificationText(unittest.TestCase):
             sender_name="Ali & Vali",
             username="@ali_user",
             phone_text="+998901234567",
+            profile_phone="+998909553516",
             matched_words=["odam bor", "odam bor"],
         )
         self.assertIn("Ali &amp; Vali", text)
         self.assertIn('href="https://t.me/ali_user"', text)
         self.assertIn("\n<a href=\"https://t.me/ali_user\">@ali_user</a>", text)
+        self.assertIn("👤 <b>Profil:</b> +998909553516", text)
         self.assertIn("💬 <b>Matn:</b> +998901234567", text)
-        self.assertIn("🔑 odam bor", text)
+        self.assertIn("🔑 <b>Kalit so‘zlar:</b> odam bor", text)
+        detail_lines = text.splitlines()
+        keyword_index = detail_lines.index("🔑 <b>Kalit so‘zlar:</b> odam bor")
+        self.assertEqual(detail_lines[keyword_index + 1], "💬 <b>Matn:</b> +998901234567")
+        self.assertLess(text.index("👤 <b>Profil:</b>"), text.index("🔑 <b>Kalit so‘zlar:</b>"))
         self.assertNotIn("Yuboruvchi", text)
         self.assertNotIn("Telegram ID", text)
         self.assertNotIn("Telefon:", text)
@@ -81,6 +87,7 @@ class TestNotificationText(unittest.TestCase):
     def test_protected_weight_details_escape_keywords_and_show_score(self):
         text = build_protected_notification_text(
             group_title="Guruh", message_link=None, include_details=True,
+            phone_text="94 111 22 33", profile_phone="+998901234567",
             matched_words=['kerak', '<salbiy>'], match_mode='weight',
             score=3, score_threshold=2, positive_weights={'kerak': 4},
             negative_weights={'<salbiy>': -1})
@@ -88,6 +95,11 @@ class TestNotificationText(unittest.TestCase):
         self.assertIn('+4 kerak', text)
         self.assertIn('-1 &lt;salbiy&gt;', text)
         self.assertNotIn('<salbiy>', text)
+        lines = text.splitlines()
+        keyword_index = lines.index('🔑 <b>Kalit so‘zlar:</b> kerak, &lt;salbiy&gt;')
+        self.assertEqual(lines[keyword_index + 1], '💬 <b>Matn:</b> +998941112233')
+        self.assertEqual(lines[keyword_index + 2], '')
+        self.assertLess(text.index('👤 <b>Profil:</b>'), text.index('🔑 <b>Kalit so‘zlar:</b>'))
         self.assertNotIn('Xabar matni:</b>', text)
 
     def test_protected_count_condition_and_unknown_protection(self):
@@ -182,8 +194,12 @@ class TestNotificationText(unittest.TestCase):
         self.assertNotIn('tg://user?id=', text)
 
     def test_normal_notification_separates_sections_and_shortens_keywords(self):
-        text = self._build(raw_text='asl & matn')
-        self.assertIn('🔑 mashina, kerak', text)
+        text = self._build(
+            raw_text='asl & matn',
+            phone_text='94 111 22 33',
+            profile_phone='+998901234567',
+        )
+        self.assertIn('🔑 <b>Kalit so‘zlar:</b> mashina, kerak', text)
         self.assertNotIn('Topilgan kalitlar', text)
         self.assertNotIn('Yuboruvchi', text)
         self.assertNotIn('Telegram ID', text)
@@ -192,7 +208,13 @@ class TestNotificationText(unittest.TestCase):
             '👤 Ali\n<a href="https://t.me/alice">@alice</a>',
             text,
         )
+        self.assertIn('👤 <b>Profil:</b> +998901234567', text)
         self.assertIn('asl &amp; matn', text)
+        lines = text.splitlines()
+        keyword_index = lines.index('🔑 <b>Kalit so‘zlar:</b> mashina, kerak')
+        self.assertEqual(lines[keyword_index + 1], '💬 <b>Matn:</b> +998941112233')
+        self.assertEqual(lines[keyword_index + 2], '')
+        self.assertIn('🔔 <b>Shart:</b> kamida 2 ta — bajarildi', lines[keyword_index + 3])
 
     def test_uzbek_phone_formats_normalize_to_dial_ready_form(self):
         for value in (
