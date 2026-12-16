@@ -73,7 +73,7 @@ from notifier import (
     build_notification_text,
     build_protected_notification_markup,
     build_protected_notification_text,
-    find_phone_text,
+    find_phone_numbers,
     send_to_bot_api,
 )
 from scan_diagnostics import (
@@ -1071,7 +1071,10 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
                         "owner=%s chat=%s",
                         owner_id, chat_id, exc_info=True,
                     )
-            phone = find_phone_text(raw_text, sender if not foreign_view else None) if include_details else None
+            phone_text, profile_phone = (
+                find_phone_numbers(raw_text, sender if not foreign_view else None)
+                if include_details else (None, None)
+            )
             matched_words = getattr(verdict, "matched", []) if include_details else []
             text = build_protected_notification_text(
                 group_title=group_title,
@@ -1081,7 +1084,8 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
                 sender_name=sender_name,
                 username=username,
                 user_id=protected_sender_id,
-                phone=phone,
+                phone_text=phone_text,
+                profile_phone=profile_phone,
                 matched_words=matched_words,
                 match_mode=getattr(verdict, "mode", None),
                 required_count=getattr(verdict, "required", None),
@@ -1151,14 +1155,13 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
         if refreshed is not None:
             sender = refreshed
             foreign_view = False
-        sender_name, username, user_id = "Noma'lum", "Yo'q", getattr(sender, "id", None)
+        sender_name, username, user_id = None, None, getattr(sender, "id", None)
         if sender is not None:
             sender_name = (
                 f"{getattr(sender, 'first_name', '') or ''} "
                 f"{getattr(sender, 'last_name', '') or ''}"
-            ).strip() or getattr(sender, "title", "") or "Noma'lum"
-            if getattr(sender, "username", None):
-                username = f"@{sender.username}"
+            ).strip() or getattr(sender, "title", "") or None
+            username = getattr(sender, "username", None)
 
         if peer is None and sender_user_id is None and isinstance(sender, User):
             sender_user_id = sender.id
@@ -1169,13 +1172,16 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
                 )
                 return
 
-        phone = find_phone_text(raw_text, sender if not foreign_view else None)
+        phone_text, profile_phone = find_phone_numbers(
+            raw_text, sender if not foreign_view else None
+        )
         text = build_notification_text(
             group_title=group_title,
             sender_name=sender_name,
             username=username,
             user_id=user_id,
-            phone=phone,
+            phone_text=phone_text,
+            profile_phone=profile_phone,
             raw_text=raw_text,
             matched_words=verdict.matched,
             required_count=verdict.required,
@@ -1209,10 +1215,6 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
         review_id = save_lead_review(owner_id, verdict.matched)
         if review_id:
             rows.append(build_feedback_row(review_id))
-            text += (
-                "\n\nℹ️ ❌ Keraksiz bosilsa, ushbu bildirishnoma "
-                "ko‘rib chiqish uchun adminga yuboriladi."
-            )
         markup = {"inline_keyboard": rows} if rows else None
 
         # Bildirishnoma FAQAT guruh egasiga yuboriladi (chat_id=owner_id)

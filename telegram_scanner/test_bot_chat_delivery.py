@@ -74,15 +74,25 @@ class BotChatDeliveryTests(unittest.IsolatedAsyncioTestCase):
         client = Client()
         handler = sm._make_handler(101, client)
         send = AsyncMock(return_value=True)
-        with patch.object(sm, 'send_to_bot_api', send), patch.object(sm, 'save_lead_review', return_value=None):
-            await handler(event(-100111, 43))
+        ev = event(-100111, 43)
+        ev.raw_text += ' 94 111 22 33'
+        with patch.object(sm, 'send_to_bot_api', send), patch.object(sm, 'save_lead_review', return_value=88):
+            await handler(ev)
         send.assert_awaited_once()
         alert, markup = send.await_args.args
         self.assertEqual(send.await_args.kwargs['chat_id'], 101)
-        for expected in ('mashina kerak', 'Ali', '@testuser', '998901234567', 'https://t.me/publicgroup/43'):
+        for expected in ('mashina kerak', 'Ali', '@testuser', '+998901234567', 'https://t.me/publicgroup/43'):
             self.assertIn(expected, alert)
-        self.assertTrue(any(button.get('url') == 'https://t.me/publicgroup/43'
-                            for row in markup['inline_keyboard'] for button in row))
+        self.assertNotIn('Yuboruvchi', alert)
+        self.assertNotIn('Telegram ID', alert)
+        self.assertIn('💬 <b>Matn:</b> +998941112233', alert)
+        self.assertIn('👤 <b>Profil:</b> +998901234567', alert)
+        self.assertNotIn('Telefon:', alert)
+        self.assertNotIn('Keraksiz bosilsa', alert)
+        buttons = [button for row in markup['inline_keyboard'] for button in row]
+        self.assertTrue(any(button.get('url') == 'https://t.me/publicgroup/43' for button in buttons))
+        self.assertTrue(any(button.get('callback_data') == 'fb:88:1' for button in buttons))
+        self.assertTrue(any(button.get('callback_data') == 'fb:88:0' for button in buttons))
         client.send_message.assert_not_awaited()
         client.forward_messages.assert_not_awaited()
 
