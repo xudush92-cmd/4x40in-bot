@@ -101,12 +101,20 @@ _session_health_states: dict[int, tuple[object, tuple[str, str]]] = {}
 _SESSION_HEALTH_INTERVAL = 15
 
 
-def _record_daily_match(owner_id: int) -> None:
-    """Kunlik statistika xatosi skanerning mavjud bildirishnomasini to'xtatmasin."""
+def _record_daily_match(owner_id: int) -> int | None:
+    """Kunlik statistikani yozib, foydalanuvchining shu kundagi raqamini oladi."""
     try:
-        record_user_filtered_message(owner_id)
+        return record_user_filtered_message(owner_id)
     except Exception:
         logger.exception("Kunlik statistika yozilmadi owner=%s", owner_id)
+        return None
+
+
+def _with_daily_lead_number(text: str, number: int | None) -> str:
+    """Kunlik ketma-ket raqamni bildirishnomaning birinchi qatoriga qo'shadi."""
+    if number is None or number < 1:
+        return text
+    return f"🔢 Bugun: {number}\n{text}"
 
 
 def _session_health(client) -> tuple[str, str]:
@@ -694,8 +702,45 @@ def _public_sender_view(sender):
     )
 
 
-# Faqat mos xabarda va username yo'q bo'lsa, egasining o'z sessiyasidan
-# yangilashga urinamiz. Tarmoq sekinlashsa bildirishnoma ushlanib qolmaydi.
+def _positive_user_id(value):
+    """Faqat Telegram foydalanuvchi ID'si bo'la oladigan musbat ID'ni oladi."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        user_id = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if user_id <= 0 or user_id >= 2**63:
+        return None
+    if isinstance(value, float) and value != user_id:
+        return None
+    return user_id
+
+
+def _verified_sender_user_id(peer, sender=None):
+    """Faqat PeerUser yoki Telethon User tasdiqlagan ID'ni qaytaradi."""
+    if isinstance(peer, PeerUser):
+        user_id = _positive_user_id(peer.user_id)
+        if user_id is not None:
+            return user_id
+    if isinstance(sender, User):
+        return _positive_user_id(getattr(sender, "id", None))
+    return None
+
+
+def _verified_sender_username(sender, sender_user_id=None):
+    """Username'ni faqat aynan shu yuboruvchining User entity'sidan oladi."""
+    if not isinstance(sender, User):
+        return None
+    sender_id = _positive_user_id(getattr(sender, "id", None))
+    verified_id = _positive_user_id(sender_user_id)
+    if sender_id is None or (verified_id is not None and sender_id != verified_id):
+        return None
+    return getattr(sender, "username", None)
+
+
+# Faqat mos xabarda va yaroqli ommaviy username yo'q bo'lsa, egasining o'z
+# sessiyasidan yangilashga urinamiz. Tarmoq sekinlashsa bildirishnoma ushlanib qolmaydi.
 _PROFILE_LOOKUP_TIMEOUT = 0.8
 _PROFILE_LOOKUP_GAP = 3.0
 _profile_lookup_next: dict[int, float] = {}
@@ -703,7 +748,9 @@ _profile_lookup_slots = asyncio.Semaphore(4)
 
 
 async def _owner_sender_refresh(owner_id, client, sender_id, sender):
-    if not sender_id or getattr(sender, "username", None):
+    sender_id = _positive_user_id(sender_id)
+    username = _verified_sender_username(sender, sender_id)
+    if not sender_id or build_protected_sender_link(username, None):
         return None
     now = time.monotonic()
     if _profile_lookup_next.get(owner_id, 0) > now or _profile_lookup_slots.locked():
@@ -1006,11 +1053,14 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
                 _log_skip(owner_id, event.chat_id, verdict)
             return
 
-        # PeerUser — asosiy ID manbai. Peer qisman bo'lsa, keyin faqat
-        # Telethon tasdiqlagan User entity'sidan zaxira ID olinadi; kanal yoki
-        # anonim administrator ID'si hech qachon foydalanuvchi deb olinmaydi.
+        # PeerUser — asosiy ID manbai. Peer bo'lmasa Telethon event'ining
+        # musbat sender_id'si yordam beradi; entity topilgach esa faqat User
+        # turidagi va aynan shu ID'ga mos ma'lumot qabul qilinadi. Kanal ID'si
+        # hech qachon mijoz profili deb olinmaydi.
         peer = getattr(message, "from_id", None)
-        sender_user_id = peer.user_id if isinstance(peer, PeerUser) else None
+        sender_user_id = _verified_sender_user_id(peer)
+        if sender_user_id is None and peer is None:
+            sender_user_id = _positive_user_id(getattr(event, "sender_id", None))
         if sender_user_id and is_sender_blocked(owner_id, sender_user_id):
             logger.info("[SCAN] blocked-sender owner=%s", owner_id)
             group_timing.stop(
@@ -1038,7 +1088,7 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
                 "url": admin_link,
             }]]} if admin_link else None)
             increment_user_counter(owner_id, "leads_found")
-            _record_daily_match(owner_id)
+            text = _with_daily_lead_number(text, _record_daily_match(owner_id))
             set_user_last_found(owner_id)
             increment_counter("leads_found")
             if await _send_notification(text, markup):
@@ -1072,33 +1122,41 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
             # telefoni faqat egasining o'z akkauntiga ko'rinsa ishlatiladi.
             include_details = protected and not protection_unknown
             sender_name, username, sender = None, None, None
-            # Telethon ma'lumoti entity keshida bo'lmasa get_sender() None qaytarishi
-            # mumkin. Eventning sender_id si profil havolasi uchun fallback bo'ladi.
-            protected_sender_id = sender_user_id or getattr(event, "sender_id", None)
+            # ID faqat PeerUser, Telethon User yoki Peer bo'lmagandagi musbat
+            # event.sender_id'dan olinadi; Channel.id profil ID sifatida ishlamaydi.
+            protected_sender_id = sender_user_id
             if include_details:
                 try:
                     sender = getattr(event, "sender", None) or await event.get_sender()
                     if foreign_view:
                         sender = _public_sender_view(sender)
-                    refreshed = await _owner_sender_refresh(owner_id, client, sender_user_id, sender)
+                    resolved_user_id = _verified_sender_user_id(peer, sender)
+                    if resolved_user_id is not None and resolved_user_id != sender_user_id:
+                        sender_user_id = resolved_user_id
+                        if is_sender_blocked(owner_id, sender_user_id):
+                            group_timing.stop(
+                                owner_id, chat_id, message_id, source=delivery_source,
+                                reason="blocked_sender",
+                            )
+                            return
+                    elif peer is None and sender is not None:
+                        # Entity kanal/guruh bo'lsa, event ID fallback'i ham
+                        # unga tegishli profil havolasi bo'lib qolmasin.
+                        sender_user_id = None
+                    refreshed = await _owner_sender_refresh(
+                        owner_id, client, sender_user_id, sender
+                    )
                     if refreshed is not None:
                         sender = refreshed
                         foreign_view = False
+                        sender_user_id = _verified_sender_user_id(peer, sender)
                     if sender is not None:
                         sender_name = (
                             f"{getattr(sender, 'first_name', '') or ''} "
                             f"{getattr(sender, 'last_name', '') or ''}"
                         ).strip() or getattr(sender, "title", "") or None
-                        username = getattr(sender, "username", None)
-                        protected_sender_id = getattr(sender, "id", None) or protected_sender_id
-                        if peer is None and sender_user_id is None and isinstance(sender, User):
-                            sender_user_id = sender.id
-                            if is_sender_blocked(owner_id, sender_user_id):
-                                group_timing.stop(
-                                    owner_id, chat_id, message_id, source=delivery_source,
-                                    reason="blocked_sender",
-                                )
-                                return
+                        username = _verified_sender_username(sender, sender_user_id)
+                    protected_sender_id = sender_user_id
                 except Exception:
                     logger.warning(
                         "[SCAN] protected-match yuboruvchi olinmadi "
@@ -1147,7 +1205,7 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
                 )
                 return
             increment_user_counter(owner_id, "leads_found")
-            _record_daily_match(owner_id)
+            text = _with_daily_lead_number(text, _record_daily_match(owner_id))
             set_user_last_found(owner_id)
             increment_counter("leads_found")
             if await _send_notification(text, markup):
@@ -1185,28 +1243,29 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
             raise
         if foreign_view:
             sender = _public_sender_view(sender)
-        if sender_user_id is None and isinstance(sender, User):
-            # Ba'zi update'larda from_id PeerUser emas, lekin Telethon
-            # yuboruvchini User sifatida yechib beradi. Uning ID'si xavfsiz
-            # fallback; PeerChannel/anonymous sender bunga kirmaydi.
-            sender_user_id = sender.id
+        resolved_user_id = _verified_sender_user_id(peer, sender)
+        if resolved_user_id is not None and resolved_user_id != sender_user_id:
+            sender_user_id = resolved_user_id
             if is_sender_blocked(owner_id, sender_user_id):
                 group_timing.stop(
                     owner_id, chat_id, message_id, source=delivery_source,
                     reason="blocked_sender",
                 )
                 return
+        elif peer is None and sender is not None:
+            sender_user_id = None
         refreshed = await _owner_sender_refresh(owner_id, client, sender_user_id, sender)
         if refreshed is not None:
             sender = refreshed
             foreign_view = False
-        sender_name, username, user_id = None, None, getattr(sender, "id", None)
+            sender_user_id = _verified_sender_user_id(peer, sender)
+        sender_name, username, user_id = None, None, sender_user_id
         if sender is not None:
             sender_name = (
                 f"{getattr(sender, 'first_name', '') or ''} "
                 f"{getattr(sender, 'last_name', '') or ''}"
             ).strip() or getattr(sender, "title", "") or None
-            username = getattr(sender, "username", None)
+            username = _verified_sender_username(sender, sender_user_id)
 
         phone_text, profile_phone = find_phone_numbers(
             raw_text, sender if not foreign_view else None
@@ -1255,7 +1314,7 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
 
         # Bildirishnoma FAQAT guruh egasiga yuboriladi (chat_id=owner_id)
         increment_user_counter(owner_id, "leads_found")
-        _record_daily_match(owner_id)
+        text = _with_daily_lead_number(text, _record_daily_match(owner_id))
         set_user_last_found(owner_id)
         increment_counter("leads_found")
         if await _send_notification(text, markup):

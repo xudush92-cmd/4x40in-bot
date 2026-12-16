@@ -1276,8 +1276,10 @@ def get_user_counter(user_id: int, key: str) -> int:
     return int(row[0]) if row else 0
 
 
-def record_user_filtered_message(user_id: int, at: int | float | None = None) -> None:
-    """Bitta topilgan xabarni Toshkent sanasi bo'yicha kunlik arxivga yozadi."""
+def record_user_filtered_message(
+    user_id: int, at: int | float | None = None,
+) -> int:
+    """Kunlik hisobni oshirib, shu egasining bugungi raqamini qaytaradi."""
     timestamp = time.time() if at is None else at
     stat_date = datetime.fromtimestamp(timestamp, _STATS_TIMEZONE).date().isoformat()
     with closing(_connect()) as conn, conn:
@@ -1287,6 +1289,12 @@ def record_user_filtered_message(user_id: int, at: int | float | None = None) ->
             "filtered_messages = filtered_messages + 1",
             (user_id, stat_date),
         )
+        row = conn.execute(
+            "SELECT filtered_messages FROM user_daily_stats "
+            "WHERE user_id = ? AND stat_date = ?",
+            (user_id, stat_date),
+        ).fetchone()
+    return int(row[0]) if row else 0
 
 
 def get_filtered_message_total(
