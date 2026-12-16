@@ -1,6 +1,11 @@
 import sqlite3
 import time
 from contextlib import closing, contextmanager
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+
+_STATS_TIMEZONE = ZoneInfo("Asia/Tashkent")
 
 from config import DB_NAME
 from matcher import canonical_entry, display_entry
@@ -209,9 +214,32 @@ def init_db() -> None:
                             key TEXT NOT NULL,
                             value INTEGER DEFAULT 0,
                             PRIMARY KEY (user_id, key))""")
+        # Kunlik hisob yangi versiyadan boshlab yig'iladi; eski umumiy
+        # hisoblagichdan o'tmishdagi kunlarni taxmin qilib to'ldirmaymiz.
+        conn.execute("""CREATE TABLE IF NOT EXISTS user_daily_stats (
+                            user_id INTEGER NOT NULL,
+                            stat_date TEXT NOT NULL,
+                            filtered_messages INTEGER NOT NULL DEFAULT 0,
+                            PRIMARY KEY (user_id, stat_date))""")
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_user_daily_stats_date
+                        ON user_daily_stats (stat_date, user_id)""")
+        # Yuborilgan avtomatik hisobotlar: sana + qabul qiluvchi noyob,
+        # jarayon qayta ishga tushsa bir xabarni qayta yubormaslik uchun.
+        conn.execute("""CREATE TABLE IF NOT EXISTS daily_report_deliveries (
+                            report_date TEXT NOT NULL,
+                            recipient_id INTEGER NOT NULL,
+                            status TEXT NOT NULL DEFAULT 'pending',
+                            updated_at INTEGER NOT NULL DEFAULT 0,
+                            PRIMARY KEY (report_date, recipient_id))""")
         # Standart sozlamalar
         conn.execute(
             "INSERT OR IGNORE INTO settings (key, value) VALUES ('is_active', '1')"
+        )
+        # Aniq boshlanish vaqtini saqlaymiz: kunlik/oylik tarix bundan oldin
+        # mavjud bo'lmagan va eski jami hisoblagichdan qayta tiklanmaydi.
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+            ("daily_stats_started_at", str(int(time.time()))),
         )
         # Xabar berish sharti: kamida nechta kalit topilsa xabar beriladi.
         # 2 — amaliy o'lchov bo'yicha eng yaxshi (qisqa mijoz xabarlari
@@ -259,6 +287,7 @@ def _migrate_user_columns(conn) -> None:
         "session_status": "TEXT DEFAULT 'none'",
         "last_warn_date": "TEXT DEFAULT ''",
         "last_found_at": "INTEGER DEFAULT 0",
+        "subscription_started_at": "INTEGER DEFAULT 0",
         "scanner_enabled": "INTEGER DEFAULT 1",
         "own_match_count": "INTEGER DEFAULT 0",
         "own_score_threshold": "REAL DEFAULT 0",
@@ -971,6 +1000,8 @@ def delete_user_completely(user_id: int) -> None:
         conn.execute("DELETE FROM user_filter_settings WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM user_groups WHERE owner_user_id = ?", (user_id,))
         conn.execute("DELETE FROM user_counters WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM user_daily_stats WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM daily_report_deliveries WHERE recipient_id = ?", (user_id,))
         conn.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
 
 
@@ -979,14 +1010,13 @@ def set_new_term(user_id: int, days: int) -> int:
 
     Qaytaradi: yangi tugash vaqti (unix). Ogohlantirish belgisi ham tozalanadi.
     """
-    import time
-
-    expiry = int(time.time()) + int(days) * 86400
+    started_at = int(time.time())
+    expiry = started_at + int(days) * 86400
     with closing(_connect()) as conn, conn:
         conn.execute(
-            "UPDATE users SET sub_expires_at = ?, last_warn_date = '' "
-            "WHERE user_id = ?",
-            (expiry, user_id),
+            "UPDATE users SET sub_expires_at = ?, subscription_started_at = ?, "
+            "last_warn_date = '' WHERE user_id = ?",
+            (expiry, started_at, user_id),
         )
     return expiry
 
@@ -1244,6 +1274,101 @@ def get_user_counter(user_id: int, key: str) -> int:
             (user_id, key),
         ).fetchone()
     return int(row[0]) if row else 0
+
+
+def record_user_filtered_message(user_id: int, at: int | float | None = None) -> None:
+    """Bitta topilgan xabarni Toshkent sanasi bo'yicha kunlik arxivga yozadi."""
+    timestamp = time.time() if at is None else at
+    stat_date = datetime.fromtimestamp(timestamp, _STATS_TIMEZONE).date().isoformat()
+    with closing(_connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO user_daily_stats (user_id, stat_date, filtered_messages) "
+            "VALUES (?, ?, 1) ON CONFLICT(user_id, stat_date) DO UPDATE SET "
+            "filtered_messages = filtered_messages + 1",
+            (user_id, stat_date),
+        )
+
+
+def get_filtered_message_total(
+    start_date: str, end_date: str, user_id: int | None = None
+) -> int:
+    """[start_date, end_date) kunlaridagi hisob; kunlar ISO YYYY-MM-DD."""
+    with closing(_connect()) as conn:
+        if user_id is None:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(filtered_messages), 0) "
+                "FROM user_daily_stats WHERE stat_date >= ? AND stat_date < ?",
+                (start_date, end_date),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(filtered_messages), 0) "
+                "FROM user_daily_stats WHERE user_id = ? "
+                "AND stat_date >= ? AND stat_date < ?",
+                (user_id, start_date, end_date),
+            ).fetchone()
+    return int(row[0] or 0)
+
+
+def get_all_user_filtered_totals(start_date: str, end_date: str) -> list[tuple[int, int]]:
+    """Davr bo'yicha foydalanuvchi kesimidagi (user_id, count) yig'indilar."""
+    with closing(_connect()) as conn:
+        rows = conn.execute(
+            "SELECT user_id, SUM(filtered_messages) FROM user_daily_stats "
+            "WHERE stat_date >= ? AND stat_date < ? GROUP BY user_id ORDER BY user_id",
+            (start_date, end_date),
+        ).fetchall()
+    return [(int(user_id), int(total)) for user_id, total in rows]
+
+
+def get_user_subscription_started_at(user_id: int) -> int:
+    with closing(_connect()) as conn:
+        row = conn.execute(
+            "SELECT subscription_started_at FROM users WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    return int(row[0] or 0) if row else 0
+
+
+def claim_daily_report(
+    report_date: str,
+    recipient_id: int,
+    now: int | None = None,
+    *,
+    retry_after: int = 900,
+    stale_after: int = 1800,
+) -> bool:
+    """Atomik ravishda hisobot jo'natish huquqini oladi (takrorlardan himoya)."""
+    timestamp = int(time.time()) if now is None else int(now)
+    with closing(_connect()) as conn, conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO daily_report_deliveries "
+            "(report_date, recipient_id, status, updated_at) VALUES (?, ?, 'pending', ?)",
+            (report_date, recipient_id, timestamp - retry_after),
+        )
+        cur = conn.execute(
+            "UPDATE daily_report_deliveries SET status = 'sending', updated_at = ? "
+            "WHERE report_date = ? AND recipient_id = ? AND "
+            "((status = 'pending' AND updated_at <= ?) OR "
+            "(status = 'sending' AND updated_at <= ?))",
+            (timestamp, report_date, recipient_id,
+             timestamp - retry_after, timestamp - stale_after),
+        )
+        return cur.rowcount == 1
+
+
+def finish_daily_report(
+    report_date: str, recipient_id: int, sent: bool, now: int | None = None
+) -> None:
+    """Yuborish natijasini saqlaydi; xatoda cooldown'dan keyin qayta uriniladi."""
+    timestamp = int(time.time()) if now is None else int(now)
+    status = "sent" if sent else "pending"
+    with closing(_connect()) as conn, conn:
+        conn.execute(
+            "UPDATE daily_report_deliveries SET status = ?, updated_at = ? "
+            "WHERE report_date = ? AND recipient_id = ? AND status = 'sending'",
+            (status, timestamp, report_date, recipient_id),
+        )
 
 
 def set_user_last_found(user_id: int) -> None:

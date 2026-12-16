@@ -25,6 +25,7 @@ class UserMenuButtonsTests(unittest.TestCase):
                         self.assertNotIn(removed, buttons)
                     if not connected:
                         self.assertIn(bot.BTN_LOGIN, buttons)
+                        self.assertIn(bot.BTN_STATS, buttons)
                     else:
                         for retained in (bot.BTN_GROUP_ADD, bot.BTN_GROUPS, bot.BTN_STATS,
                                          bot.BTN_ACCOUNT, bot.BTN_BLOCKED,
