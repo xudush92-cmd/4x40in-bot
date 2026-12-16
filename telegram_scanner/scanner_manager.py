@@ -1002,8 +1002,9 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
                 _log_skip(owner_id, event.chat_id, verdict)
             return
 
-        # Faqat Telethon tasdiqlagan shaxsiy PeerUser ID ishlatiladi;
-        # anonim administrator/kanal ID si hech qachon shaxs deb bloklanmaydi.
+        # PeerUser — asosiy ID manbai. Peer qisman bo'lsa, keyin faqat
+        # Telethon tasdiqlagan User entity'sidan zaxira ID olinadi; kanal yoki
+        # anonim administrator ID'si hech qachon foydalanuvchi deb olinmaydi.
         peer = getattr(message, "from_id", None)
         sender_user_id = peer.user_id if isinstance(peer, PeerUser) else None
         if sender_user_id and is_sender_blocked(owner_id, sender_user_id):
@@ -1180,6 +1181,17 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
             raise
         if foreign_view:
             sender = _public_sender_view(sender)
+        if sender_user_id is None and isinstance(sender, User):
+            # Ba'zi update'larda from_id PeerUser emas, lekin Telethon
+            # yuboruvchini User sifatida yechib beradi. Uning ID'si xavfsiz
+            # fallback; PeerChannel/anonymous sender bunga kirmaydi.
+            sender_user_id = sender.id
+            if is_sender_blocked(owner_id, sender_user_id):
+                group_timing.stop(
+                    owner_id, chat_id, message_id, source=delivery_source,
+                    reason="blocked_sender",
+                )
+                return
         refreshed = await _owner_sender_refresh(owner_id, client, sender_user_id, sender)
         if refreshed is not None:
             sender = refreshed
@@ -1191,15 +1203,6 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
                 f"{getattr(sender, 'last_name', '') or ''}"
             ).strip() or getattr(sender, "title", "") or None
             username = getattr(sender, "username", None)
-
-        if peer is None and sender_user_id is None and isinstance(sender, User):
-            sender_user_id = sender.id
-            if is_sender_blocked(owner_id, sender_user_id):
-                group_timing.stop(
-                    owner_id, chat_id, message_id, source=delivery_source,
-                    reason="blocked_sender",
-                )
-                return
 
         phone_text, profile_phone = find_phone_numbers(
             raw_text, sender if not foreign_view else None

@@ -9,7 +9,7 @@ os.environ.setdefault('API_ID', '1')
 os.environ.setdefault('API_HASH', 'x')
 os.environ.setdefault('BOT_TOKEN', '1:x')
 
-from telethon.tl.types import PeerUser, PeerChannel
+from telethon.tl.types import PeerUser, PeerChannel, User
 import notifier
 import scanner_manager as sm
 
@@ -53,7 +53,7 @@ class ProfileDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(retry['reply_markup']['inline_keyboard'], markup['inline_keyboard'][1:])
         self.assertEqual(retry['chat_id'], 100)
 
-    async def test_handler_uses_user_peer_id_not_channel_id(self):
+    async def test_handler_uses_verified_user_id_fallback_but_not_channel_id(self):
         verdict = SimpleNamespace(ok=True, matched=['kerak'], mode='count', required=1,
                                   score=3, threshold=3, positives={}, negatives={})
         async def run(peer, sender):
@@ -76,6 +76,18 @@ class ProfileDeliveryTests(unittest.IsolatedAsyncioTestCase):
         channel = await run(PeerChannel(channel_id=500), SimpleNamespace(id=500, title='Channel', username=None, phone=None))
         self.assertNotIn('tg://user?id=500', channel.args[0])
         self.assertFalse(any(b.get('url') == 'tg://user?id=500' for row in channel.args[1]['inline_keyboard'] for b in row))
+
+        # The peer metadata can be non-user while Telethon resolves the
+        # actual sender as a User; use that verified ID, never the channel ID.
+        resolved_user = await run(
+            PeerChannel(channel_id=900), User(id=501, first_name='Bekzod')
+        )
+        self.assertIn('tg://user?id=501', resolved_user.args[0])
+        self.assertTrue(any(
+            b.get('url') == 'tg://user?id=501'
+            for row in resolved_user.args[1]['inline_keyboard'] for b in row
+        ))
+        self.assertNotIn('tg://user?id=900', resolved_user.args[0])
 
 
 if __name__ == '__main__':
