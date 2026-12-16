@@ -1,10 +1,11 @@
 """Faqat egasining bot chatiga yetkazish; Saved Messages nusxasi yo'q."""
+import asyncio
 import os
 import tempfile
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 os.environ.setdefault('ADMIN_ID', '777')
 os.environ.setdefault('API_ID', '1')
@@ -55,6 +56,96 @@ class BotChatDeliveryTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.db_patch.stop()
         self.tmp.cleanup()
+
+    async def test_expired_subscription_still_scans_but_sends_only_redacted_notice(self):
+        with db.closing(db._connect()) as conn, conn:
+            conn.execute(
+                'UPDATE users SET sub_expires_at=? WHERE user_id=?',
+                (int(time.time()) - 60, 101),
+            )
+        client = Client()
+        handler = sm._make_handler(101, client)
+        ev = event(-100111, 12)
+        send = AsyncMock(return_value=True)
+        review = Mock()
+        with patch.object(sm, 'send_to_bot_api', send), \
+             patch.object(sm, 'save_lead_review', review), \
+             patch.object(sm, 'increment_user_counter'), \
+             patch.object(sm, '_record_daily_match'), \
+             patch.object(sm, 'set_user_last_found'), \
+             patch.object(sm, 'increment_counter'):
+            await handler(ev)
+            await handler(ev)  # bir xil Telegram xabari faqat bir marta ogohlantiradi
+
+        send.assert_awaited_once()
+        text, markup = send.await_args.args
+        self.assertEqual(
+            text,
+            '✅ <b>MIJOZ TOPILDI</b>\n\n'
+            'Tarifingiz bo‘lmagani uchun mijoz xabari va profili sizga ko‘rinmaydi.',
+        )
+        for private_detail in ('mashina kerak', 'Ali', '@testuser', '998901234567', 'Test guruh'):
+            self.assertNotIn(private_detail, text)
+        self.assertEqual(send.await_args.kwargs['chat_id'], 101)
+        buttons = [button for row in markup['inline_keyboard'] for button in row]
+        self.assertEqual(buttons, [{
+            'text': '👤 Admin bilan bog‘lanish',
+            'url': f'tg://user?id={sm.ADMIN_ID}',
+        }])
+        review.assert_not_called()
+        ev.get_sender.assert_not_awaited()
+        client.send_message.assert_not_awaited()
+        client.forward_messages.assert_not_awaited()
+
+    async def test_inactive_tariff_still_respects_start_group_and_keyword_filters(self):
+        with db.closing(db._connect()) as conn, conn:
+            conn.execute('UPDATE users SET sub_expires_at=0 WHERE user_id=101')
+        default_verdict = sm.evaluate(101, 'mashina kerak', chat_id=-100111)
+        self.assertFalse(default_verdict.ok)
+        self.assertEqual(default_verdict.stage, 'tariff')
+        scan_verdict = sm.evaluate(
+            101, 'mashina kerak', chat_id=-100111,
+            allow_inactive_subscription=True,
+        )
+        self.assertTrue(scan_verdict.ok)
+        self.assertFalse(scan_verdict.tariff_active)
+        client = Client()
+        handler = sm._make_handler(101, client)
+        no_keyword = event(-100111, 13)
+        no_keyword.raw_text = 'oddiy e’lon'
+        wrong_group = event(-100222, 14)
+        start_disabled = event(-100111, 15)
+        send = AsyncMock(return_value=True)
+        with patch.object(sm, 'send_to_bot_api', send):
+            await handler(no_keyword)
+            await handler(wrong_group)
+            db.set_user_scanner_enabled(101, False)
+            await handler(start_disabled)
+
+        send.assert_not_awaited()
+        no_keyword.get_sender.assert_not_awaited()
+        wrong_group.get_sender.assert_not_awaited()
+        start_disabled.get_sender.assert_not_awaited()
+
+    async def test_sync_now_starts_a_saved_session_without_active_tariff(self):
+        row = [None] * 11
+        row[0], row[3], row[8], row[10] = 404, 0, 'saved-session', 0
+        start = AsyncMock(return_value=True)
+        with patch.object(sm, 'get_all_users_full', return_value=[row]), \
+             patch.object(sm, 'start_user_client', start):
+            await sm.sync_now()
+        start.assert_awaited_once_with(404)
+
+    async def test_sync_loop_keeps_saved_sessions_without_active_tariff(self):
+        row = [None] * 11
+        row[0], row[3], row[8], row[10] = 405, 0, 'saved-session', 0
+        start = AsyncMock(return_value=True)
+        with patch.object(sm, 'get_all_users_full', return_value=[row]), \
+             patch.object(sm, 'start_user_client', start), \
+             patch.object(sm.asyncio, 'sleep', side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await sm._sync_loop()
+        start.assert_awaited_once_with(405)
 
     async def test_owners_only_receive_their_own_groups_and_no_saved_copies(self):
         clients = [Client() for _ in range(3)]

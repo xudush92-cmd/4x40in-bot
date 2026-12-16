@@ -76,6 +76,7 @@ class Verdict:
     score: float = 0.0
     threshold: float = 0.0
     own_threshold: bool = False
+    tariff_active: bool = True
     positives: dict = field(default_factory=dict)
     negatives: dict = field(default_factory=dict)
 
@@ -112,9 +113,13 @@ def evaluate(
     is_sticker: bool = False,
     chat_id: int | None = None,
     check_group: bool = True,
+    allow_inactive_subscription: bool = False,
 ) -> Verdict:
     """Xabar egasiga yuboriladimi — to'liq zanjir bo'yicha.
 
+    ``allow_inactive_subscription`` faqat skaner yo'lida ishlatiladi:
+    tarif bo'lmasa kalit/guruh/start filtrlari davom etadi, lekin qaytgan
+    verdict tafsilotlarni yashirish kerakligini ``tariff_active`` bilan bildiradi.
     O'qishlar keshdan beriladi; baza o'zgarsa kesh darhol yangilanadi.
     """
     with cached_read_connection() as conn:
@@ -125,6 +130,7 @@ def evaluate(
             is_sticker=is_sticker,
             chat_id=chat_id,
             check_group=check_group,
+            allow_inactive_subscription=allow_inactive_subscription,
         )
 
 
@@ -136,6 +142,7 @@ def _evaluate_with_connection(
     is_sticker: bool = False,
     chat_id: int | None = None,
     check_group: bool = True,
+    allow_inactive_subscription: bool = False,
 ) -> Verdict:
     """Bitta SQLite ulanishini zanjirning barcha DB o'qishlarida ishlatadi.
 
@@ -168,6 +175,7 @@ def _evaluate_with_connection(
 
     # 2. Tarif (admin uchun talab qilinmaydi)
     if owner_id == ADMIN_ID:
+        verdict.tariff_active = True
         add("tariff", INFO, "admin — tarif talab qilinmaydi")
     else:
         row = get_user(owner_id, conn=conn)
@@ -177,12 +185,20 @@ def _evaluate_with_connection(
         expires = row[4] if row else 0
         import time as _time
 
-        if not expires:
-            return finish("tariff", "tarif berilmagan — admin muddat bermagan")
-        if expires <= int(_time.time()):
-            return finish("tariff", "tarif muddati tugagan")
-        days = (expires - int(_time.time()) + 86399) // 86400
-        add("tariff", OK, f"faol, {days} kun qoldi")
+        if not expires or expires <= int(_time.time()):
+            verdict.tariff_active = False
+            if not allow_inactive_subscription:
+                detail = (
+                    "tarif berilmagan — admin muddat bermagan"
+                    if not expires else "tarif muddati tugagan"
+                )
+                return finish("tariff", detail)
+            detail = "tarif faol emas — mijoz tafsilotlari yashiriladi"
+            add("tariff", INFO, detail)
+        else:
+            verdict.tariff_active = True
+            days = (expires - int(_time.time()) + 86399) // 86400
+            add("tariff", OK, f"faol, {days} kun qoldi")
 
     # 3. Umumiy Stop/Start
     if not get_user_scanner_enabled(owner_id, conn=conn):
