@@ -77,9 +77,9 @@ class TestStatusText(unittest.TestCase):
              patch.object(bot, 'get_user_counter', return_value=0), \
              patch('scanner_manager.is_client_online', return_value=True):
             text = bot._admin_user_card_text(row)
-        self.assertIn('🟡 Skaner sozlamalari tayyor', text)
-        self.assertIn('faqat umumiy bildirishnoma yuborishga uriniladi', text)
-        self.assertIn('mijoz tafsilotlari yashiriladi', text)
+        self.assertIn('🟡 Tayyor — tarif faol emas', text)
+        self.assertIn('qisqa, tafsilotsiz xabar yuborishga uriniladi', text)
+        self.assertNotIn('Tarif faol emasligi skanerni o‘zi to‘xtatmaydi', text)
         self.assertNotIn('Ishlamaydi — tarif faol emas', text)
 
     def test_expired_tariff_user_status_is_ready_with_redacted_notice(self):
@@ -99,7 +99,7 @@ class TestStatusText(unittest.TestCase):
              patch.object(bot, 'get_setting', return_value='1'), \
              patch('scanner_manager.is_client_online', return_value=True):
             text = bot._user_scan_status_text(uid)
-        self.assertIn('🟡 Skaner sozlamalari tayyor', text)
+        self.assertIn('🟡 Tayyor — tarif faol emas', text)
         self.assertIn('Tarif: ❌ faol emas', text)
         self.assertIn('mijoz tafsilotlari yashiriladi', text)
         self.assertNotIn('Ishlamaydi — tarif faol emas', text)
@@ -198,6 +198,8 @@ class TestStatusText(unittest.TestCase):
              patch('scanner_manager.online_user_ids', return_value=[]):
             text = bot.scanner_status_text()
         self.assertIn('Shart bajarilmaydi: 2 ta kalit kerak', text)
+        self.assertIn('Tarif tugasa ham skaner ishlaydi', text)
+        self.assertIn('Yetkazish Telegram/Bot API ga bog‘liq; kafolatlanmaydi.', text)
 
     def test_group_diagnostics_distinguish_blocked_account_from_expired_tariff(self):
         blocked = filters.Verdict(ok=False, stage='tariff', account_blocked=True)
@@ -318,9 +320,9 @@ class TestWarningDelivery(unittest.IsolatedAsyncioTestCase):
             await bot.user_scanner_toggle(message, state)
         enabled.assert_called_once_with(101, True)
         text = message.answer.await_args.args[0]
-        self.assertIn('sozlamasi yoqildi', text)
+        self.assertIn('Start yoqildi', text)
         self.assertNotIn('yana kuzatiladi', text)
-        self.assertIn('Tarif faol bo\'lmasa', text)
+        self.assertIn('Tarif tugasa', text)
 
     async def test_dialog_auth_failure_refreshes_login_menu(self):
         message = SimpleNamespace(answer=AsyncMock())

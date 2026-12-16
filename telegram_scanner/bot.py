@@ -315,10 +315,8 @@ def _tariff_active_for_scan(user_id: int, expires) -> bool:
 
 def _inactive_tariff_scan_note() -> str:
     return (
-        "ℹ️ Tarif faol emasligi skanerni o‘zi to‘xtatmaydi. Start, Telegram "
-        "sessiyasi, tizim, kuzatuvdagi guruh va filtr shartlari bajarilsa, "
-        "mos xabar uchun faqat umumiy bildirishnoma yuborishga uriniladi; "
-        "mijoz tafsilotlari yashiriladi. Yetkazilishi Telegram/Bot API ga bog‘liq."
+        "ℹ️ Tarif faol emas — mijoz tafsilotlari yashiriladi. "
+        "Yetkazilishi Telegram/Bot API ga bog‘liq."
     )
 
 
@@ -389,8 +387,8 @@ def _scanner_working_line(
         return "❌ Ishlamaydi — hozirgi kalit/ball shartidan xabar o‘ta olmaydi"
     if not tariff_active:
         return (
-            "🟡 Skaner sozlamalari tayyor — tarif faol emas; mos xabar uchun "
-            "faqat umumiy bildirishnoma yuborishga uriniladi"
+            "🟡 Tayyor — tarif faol emas; mos topilmada qisqa, tafsilotsiz "
+            "xabar yuborishga uriniladi"
         )
     return "✅ Sozlamalar tayyor — mos xabar uchun bildirishnoma yuborishga uriniladi"
 
@@ -786,7 +784,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
         "Assalomu alaykum! 👋 Mijozlar xabarlarini qabul qilish "
         "botiga xush kelibsiz.\n\n"
         + subscription_text(row)
-        + "\n\nTarif faol bo'lsa, odatiy mos xabar tafsilotlari ko'rinadi; himoyalangan xabarlarda Telegram cheklovlari amal qiladi. Tarif faol bo'lmasa skaner to'xtamaydi va faqat umumiy bildirishnomaga urinadi. Buning uchun sessiya, Start, tizim, faol guruh va filtr shartlari bajarilishi kerak; yetkazilish Telegram/Bot API ga bog'liq."
+        + "\n\nTarif faol bo‘lsa, mos xabar tafsilotlari ko‘rinadi (himoyalangan xabarlarda ayrimlari yashiriladi). Tarif tugasa ham skaner ishlaydi; faqat qisqa, tafsilotsiz xabarga urinadi."
         + session_notice,
         parse_mode="HTML",
         reply_markup=user_menu_for(user.id),
@@ -1231,12 +1229,11 @@ async def _complete_signed_in(message: types.Message, state: FSMContext, uid: in
         except Exception:
             logger.warning("Admin client start (login) xatosi")
         text = (
-            "✅ <b>Login muvaffaqiyatli!</b>\n\nAkkaunt ulandi, Telegram "
-            "sessiya clienti ishga tushdi. Bu bildirishnoma kelishini "
-            "kafolatlamaydi: guruh, Start, umumiy tizim va filtr shartlari "
-            "ham tayyor bo'lishi kerak. 📱 Akkaunt holatini tekshiring."
+            "✅ <b>Login muvaffaqiyatli!</b>\n\nTelegram "
+            "sessiya klienti ishga tushdi. "
+            "Holatni 📱 Akkaunt holatidan tekshiring."
             if started else
-            "⚠️ Sessiya saqlandi, ammo Telegram client hozir ishga tushmadi. "
+            "⚠️ Sessiya saqlandi, client ishga tushmadi. "
             "📱 Akkaunt holatini tekshiring."
         )
         await message.answer(text, parse_mode="HTML", reply_markup=main_menu(admin=True))
@@ -1244,10 +1241,8 @@ async def _complete_signed_in(message: types.Message, state: FSMContext, uid: in
 
     await message.answer(
         "✅ <b>Login muvaffaqiyatli!</b>\n\n"
-        "⏳ Endi admin tasdiqlashini kuting. Tasdiqdan keyin sessiya "
-        "ishga tushadi; bildirishnoma uchun Start, umumiy tizim, faol guruh "
-        "va mos filtr sharti ham kerak. Tarif faol bo'lmasa, faqat umumiy "
-        "bildirishnoma yuborishga uriniladi.",
+        "⏳ Admin tasdig‘ini kuting. Tasdiqdan so‘ng 📱 Akkaunt holatidan "
+        "skaner holatini tekshiring.",
         parse_mode="HTML",
         reply_markup=user_menu_for(uid),
     )
@@ -1324,10 +1319,7 @@ async def registration_approve(callback: types.CallbackQuery):
         await bot.send_message(
             uid,
             "🎉 <b>Hisobingiz tasdiqlandi!</b>\n\n"
-            "Endi guruhlaringizni qo'shishingiz mumkin. Tarif faol bo'lsa, odatiy "
-            "mos xabar tafsilotlari ko'rinadi; himoyalangan xabarlarda Telegram "
-            "cheklovlari amal qiladi. Tarif faol bo'lmasa skaner "
-            "to'xtamaydi va faqat umumiy bildirishnoma yuborishga urinadi.\n\n"
+            "Guruh qo‘shib, 📱 Akkaunt holatidan skanerni tekshiring.\n\n"
             + account_status_text(uid),
             parse_mode="HTML",
             reply_markup=user_menu_for(uid),
@@ -1854,13 +1846,12 @@ async def user_scanner_toggle(message: types.Message, state: FSMContext):
     if enable:
         # Bu tugma faqat sozlamani o'zgartiradi; sessiya, tarif yoki
         # haqiqiy xabar yetkazilishini tasdiqlamaydi.
-        text = ("🟢 <b>Skaner sozlamasi yoqildi.</b>\n"
-                "Bu faqat Start sozlamasini o'zgartiradi. Mos bildirishnoma "
-                "uchun Telegram sessiyasi onlayn, tizim yoqilgan, guruh "
-                "kuzatuvda va filtrga mos xabar bo'lishi kerak. Tarif faol "
-                "bo'lmasa ham tarifning o'zi skanerlashni to'xtatmaydi; mos "
-                "topilmada mijoz tafsilotlari yashiriladi. Yetkazilishi "
-                "Telegram/Bot API ga bog'liq. 📱 Akkaunt holatini tekshiring.")
+        text = ("🟢 <b>Start yoqildi.</b>\n"
+                "Bildirishnoma uchun sessiya, "
+                "tizim, faol guruh va filtr "
+                "tayyor bo‘lishi kerak. Tarif tugasa ham skaner ishlaydi; "
+                "faqat qisqa, tafsilotsiz xabar yuborishga "
+                "uriniladi. 📱 Akkaunt holatini tekshiring.")
     else:
         text = ("🔴 <b>Skaner to'xtatildi.</b>\nBarcha guruhlaringizdan "
                 "xabar kelishi to'xtaydi (guruhlar o'chmaydi).")
@@ -2192,15 +2183,9 @@ def _user_threshold_keyboard(uid: int) -> InlineKeyboardMarkup:
 def _threshold_advice(uid: int) -> str:
     """Chegara nimani o'zgartirishini oddiy tilda tushuntiradi."""
     return (
-        "Chegara qancha <b>past</b> bo'lsa — shuncha ko'p xabar matn "
-        "filtridan o'tishi mumkin (lekin keraksizlari ham).\n"
-        "Qancha <b>yuqori</b> bo'lsa — kamroq xabar o‘tadi, "
-        "lekin ba'zi mijozlar o'tkazib yuborilishi mumkin.\n\n"
-        "Bu filtr natijasi bildirishnoma yetkazilishini kafolatlamaydi; "
-        "sessiya, Start, tizim va faol guruh ham kerak. Tarif tugasa "
-        "filtrlash davom etadi, ammo faqat umumiy xabar yuborishga uriniladi.\n\n"
-        "Maslahat: boshlanishiga <b>1.75</b>, shovqin ko'p bo'lsa "
-        "— <b>2.5</b>."
+        "Past chegara — ko‘proq, yuqori — kamroq matn o‘tadi. "
+        "Bildirishnoma uchun sessiya, Start, tizim va faol guruh kerak; "
+        "yetkazish kafolatlanmaydi. Tavsiya: <b>1.75</b>; shovqinda <b>2.5</b>."
     )
 
 
@@ -2226,12 +2211,9 @@ async def user_ask_match_count(message: types.Message, state: FSMContext):
         )
         return
     await message.answer(
-        f"🔔 <b>Sizning xabar shartingiz:</b> matn kamida "
-        f"<b>{get_user_match_count(uid)}</b> ta kalit so'zga mos kelsa "
-        "kalit filtri o'tadi. Bu o'zi bildirishnoma kelishini "
-        "kafolatlamaydi; qolgan skaner holatlari ham tayyor bo'lishi kerak.\n\n"
-        "Yangi sonni tugmadan tanlang yoki raqam yozib yuboring "
-        "(masalan: 2). Bu faqat <b>sizga</b> ta'sir qiladi.",
+        f"🔔 <b>Xabar sharti:</b> kamida <b>{get_user_match_count(uid)}</b> ta kalit mos kelsa, matn filtri o‘tadi. "
+        "Bildirishnoma qolgan skaner shartlariga ham bog‘liq.\n\n"
+        "Yangi sonni tanlang yoki yozing (masalan: 2).",
         parse_mode="HTML",
         reply_markup=_user_count_keyboard(),
     )
@@ -2295,10 +2277,8 @@ async def _apply_user_match_count(message: types.Message, state: FSMContext,
         notes.append(warn)
     note = ("\n\n" + "\n\n".join(notes)) if notes else ""
     await message.answer(
-        f"✅ Filtr sharti o'rnatildi: kamida <b>{value}</b> ta kalit "
-        f"mos kelishi kerak.{note}\n\nBu faqat matn filtrini sozlaydi; "
-        "sessiya, Start, tizim va guruh holati ham kerak. Tarif tugasa "
-        "mos xabarlarga faqat umumiy bildirishnomaga uriniladi.",
+        f"✅ Shart o‘rnatildi: kamida <b>{value}</b> ta kalit mos bo‘lishi kerak.{note}\n\n"
+        "Bu faqat matn filtri; bildirishnoma qolgan skaner holatlariga bog‘liq.",
         parse_mode="HTML",
         reply_markup=user_menu_for(uid),
     )
@@ -3662,10 +3642,9 @@ async def admin_list_groups(message: types.Message, state: FSMContext):
     if not groups:
         await message.answer(
             "Sizda hali guruh yo'q. ➕ Guruh qo'shish orqali qo'shing.\n\n"
-            "Admin ham o'z akkaunti bilan skanerlaydi. Guruh kuzatuvga "
-            "tayyor bo'lsa, umumiy tizim va shaxsiy Start yoqilgan, filtrga "
-            "mos xabar topilgan taqdirda bildirishnoma shu chatga yuborishga "
-            "uriniladi.",
+            "Bildirishnoma uchun "
+            "sessiya, Start, tizim va mos filtr "
+            "kerak.",
             reply_markup=main_menu(admin=True),
         )
         return
@@ -4418,9 +4397,7 @@ def _admin_user_card_text(row) -> str:
         f"🔐 Sessiya: {session_line}\n"
         f"📡 Foydalanuvchi skaneri: {'🟢 Start holatida' if scanner_enabled else '🔴 Stop holatida'}\n"
         f"⚙️ Umumiy tizim: {'✅ yoniq' if system_on else '⏸ admin toʻxtatgan'}\n"
-        f"🧪 Skaner holati: <b>{working_line}</b>\n"
-        + (_inactive_tariff_scan_note() + "\n" if not blocked and not tariff_active else "")
-        + "\n"
+        f"🧪 Skaner holati: <b>{working_line}</b>\n\n"
         f"🔔 Xabar sharti: {condition_line}\n"
         f"🔑 Kalit so'zlar: {len(get_keywords())} ta\n\n"
         f"👥 <b>Guruhlari: {len(groups)} ta</b> "
@@ -5442,12 +5419,9 @@ def scanner_status_text() -> str:
         lines.append("📭 Faol guruh yo'q — guruh ulanganini tekshiring")
     lines += [
         "",
-        "ℹ️ Bu umumiy ko‘rinish; har bir foydalanuvchida Start, ishlayotgan "
-        "sessiya, kuzatuvdagi faol guruh va mos filtr sharti ham kerak.",
-        "💳 Tarif tugashi skanerni to‘xtatmaydi: mos topilma uchun faqat "
-        "umumiy bildirishnoma yuborishga uriniladi, mijoz tafsilotlari yashiriladi.",
-        "📬 Bildirishnoma guruh egasiga yuboriladi; Bot API/Telegram yetkazishi "
-        "alohida va kafolatlanmaydi.",
+        "ℹ️ Bildirishnoma uchun Start, onlayn sessiya, faol guruh va mos filtr kerak.",
+        "💳 Tarif tugasa ham skaner ishlaydi; faqat qisqa, tafsilotsiz xabarga uriniladi.",
+        "📬 Yetkazish Telegram/Bot API ga bog‘liq; kafolatlanmaydi.",
     ]
     return "\n".join(lines)
 
@@ -5457,9 +5431,9 @@ async def scan_test_start(message: types.Message, state: FSMContext):
     await state.set_state(ScanTest.waiting_text)
     await message.answer(
         scanner_status_text()
-        + "\n\n🧪 <b>Test:</b> endi namuna xabar yozib yuboring — "
-        "filtr bosqichlarini tekshirib, mos yoki mos emasligini sabab bilan "
-        "ko'rsataman. Bu real guruhdagi yetkazilishni kafolatlamaydi."
+        + "\n\n🧪 <b>Test:</b> namuna yuboring — "
+        "matn filtrini tekshiradi; "
+        "real guruhdagi yetkazilishni tekshirmaydi."
         "\n\nBekor qilish: /cancel",
         parse_mode="HTML",
     )
@@ -5492,10 +5466,10 @@ async def toggle_system(message: types.Message, state: FSMContext):
         head = "⏸ <b>Butun tizim to'xtatildi</b> — hech kimga xabar bormaydi."
     else:
         head = (
-            "▶️ <b>Umumiy tizim yoqildi.</b> Bu xabar kelishini o'zi kafolatlamaydi."
-            "\n\nHar bir foydalanuvchida Start, ishlayotgan sessiya, kuzatuvdagi "
-            "faol guruh va mos filtr sharti ham kerak. Tarif tugasa skaner "
-            "to'xtamaydi; faqat umumiy bildirishnomaga urinadi."
+            "▶️ <b>Umumiy tizim yoqildi.</b>"
+            "\n\nBildirishnoma uchun Start, onlayn sessiya, "
+            "faol guruh va mos filtr kerak. Tarif tugasa ham skaner ishlaydi; "
+            "faqat qisqa, tafsilotsiz xabarga uriniladi."
         )
     # Eslatma: bu umumiy o'chirgich. Adminning SHAXSIY skaneri
     # 📱 Akkaunt holati ichidan boshqariladi (u alohida holat).
