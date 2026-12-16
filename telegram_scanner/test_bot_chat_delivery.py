@@ -12,7 +12,7 @@ os.environ.setdefault('API_ID', '1')
 os.environ.setdefault('API_HASH', 'x')
 os.environ.setdefault('BOT_TOKEN', '1:x')
 
-from telethon.tl.types import PeerUser
+from telethon.tl.types import PeerUser, User
 import database as db
 import scanner_manager as sm
 
@@ -33,7 +33,9 @@ def event(chat_id, mid, protected=False):
         chat_id=chat_id, is_private=False, raw_text='mashina kerak', out=False, id=mid,
         message=SimpleNamespace(from_id=PeerUser(user_id=500), noforwards=protected, sticker=None),
         get_chat=AsyncMock(return_value=SimpleNamespace(title='Test guruh', username='publicgroup', noforwards=protected)),
-        get_sender=AsyncMock(return_value=SimpleNamespace(id=500, first_name='Ali', last_name='', username='testuser', phone='998901234567')),
+        get_sender=AsyncMock(return_value=User(
+            id=500, first_name='Ali', last_name='', username='testuser', phone='998901234567'
+        )),
     )
 
 
@@ -71,7 +73,7 @@ class BotChatDeliveryTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(sm, 'send_to_bot_api', send), \
              patch.object(sm, 'save_lead_review', review), \
              patch.object(sm, 'increment_user_counter'), \
-             patch.object(sm, '_record_daily_match'), \
+             patch.object(sm, '_record_daily_match', return_value=1), \
              patch.object(sm, 'set_user_last_found'), \
              patch.object(sm, 'increment_counter'):
             await handler(ev)
@@ -81,6 +83,7 @@ class BotChatDeliveryTests(unittest.IsolatedAsyncioTestCase):
         text, markup = send.await_args.args
         self.assertEqual(
             text,
+            '🔢 Bugun: 1\n'
             '✅ <b>MIJOZ TOPILDI</b>\n\n'
             'Tarifingiz bo‘lmagani uchun mijoz xabari va profili sizga ko‘rinmaydi.',
         )
@@ -171,6 +174,7 @@ class BotChatDeliveryTests(unittest.IsolatedAsyncioTestCase):
             await handler(ev)
         send.assert_awaited_once()
         alert, markup = send.await_args.args
+        self.assertTrue(alert.startswith('🔢 Bugun: 1\n'))
         self.assertEqual(send.await_args.kwargs['chat_id'], 101)
         for expected in ('mashina kerak', 'Ali', '@testuser', '+998901234567', 'https://t.me/publicgroup/43'):
             self.assertIn(expected, alert)
@@ -187,12 +191,41 @@ class BotChatDeliveryTests(unittest.IsolatedAsyncioTestCase):
         client.send_message.assert_not_awaited()
         client.forward_messages.assert_not_awaited()
 
+    async def test_daily_lead_numbers_are_per_owner_and_increase_per_match(self):
+        verdict = SimpleNamespace(
+            ok=True, matched=['kerak'], mode='count', required=1,
+            score=3, threshold=3, positives={}, negatives={},
+        )
+        handlers = [sm._make_handler(uid, Client()) for uid in (101, 303)]
+        send = AsyncMock(return_value=True)
+        with patch.object(sm, 'evaluate', return_value=verdict), \
+             patch.object(sm, 'is_sender_blocked', return_value=False), \
+             patch.object(sm, 'send_to_bot_api', send), \
+             patch.object(sm, 'save_lead_review', return_value=None), \
+             patch.object(sm, 'increment_user_counter'), \
+             patch.object(sm, 'set_user_last_found'), \
+             patch.object(sm, 'increment_counter'), \
+             patch.object(sm, '_share_push'):
+            await handlers[0](event(-100111, 60))
+            await handlers[0](event(-100111, 61))
+            await handlers[1](event(-100111, 60))
+
+        self.assertEqual(
+            [call.kwargs['chat_id'] for call in send.await_args_list],
+            [101, 101, 303],
+        )
+        self.assertEqual(
+            [call.args[0].splitlines()[0] for call in send.await_args_list],
+            ['🔢 Bugun: 1', '🔢 Bugun: 2', '🔢 Bugun: 1'],
+        )
+
     async def test_protected_content_is_not_copied_or_forwarded(self):
         client = Client()
         handler = sm._make_handler(101, client)
         send = AsyncMock(return_value=True)
         with patch.object(sm, 'send_to_bot_api', send):
             await handler(event(-100111, 42, protected=True))
+        self.assertTrue(send.await_args.args[0].startswith('🔢 Bugun: 1\n'))
         self.assertEqual(send.await_args.kwargs['chat_id'], 101)
         self.assertNotIn('mashina kerak', send.await_args.args[0])
         self.assertIn('guruhdagi asl xabarni ochish', send.await_args.args[0].lower())

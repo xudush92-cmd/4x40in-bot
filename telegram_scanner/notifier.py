@@ -114,21 +114,39 @@ def build_feedback_row(review_id: int) -> list[dict]:
     ]
 
 
+_ID_PROFILE_LINK_RE = re.compile(
+    r'<a href="tg://user\?id=[0-9]+">(.*?)</a>', re.DOTALL
+)
+
+
+def _without_id_profile_text_links(text):
+    """ID asosidagi HTML profil havolasini olib, ismni oddiy matn qoldiradi."""
+    return _ID_PROFILE_LINK_RE.sub(r'\1', text)
+
+
+def _without_id_profile_markup(reply_markup):
+    """ID profili tugmasini olib, asl xabar va boshqa tugmalarni saqlaydi."""
+    if not reply_markup:
+        return reply_markup
+    rows = []
+    changed = False
+    for row in reply_markup.get("inline_keyboard", []):
+        kept = [button for button in row
+                if not str(button.get("url", "")).startswith("tg://user?id=")]
+        changed = changed or len(kept) != len(row)
+        if kept:
+            rows.append(kept)
+    if not changed:
+        return reply_markup
+    return {**reply_markup, "inline_keyboard": rows} if rows else None
+
+
 def _without_id_profile_links(text, reply_markup):
-    """ID mention Telegram tomonidan rad etilsa, boshqa tugma/havolalarni saqlash."""
-    clean_text = re.sub(r'<a href="tg://user\?id=[0-9]+">(.*?)</a>', r'\1', text, flags=re.DOTALL)
-    if clean_text != text:
+    """ID havolasi rad etilsa, profilni olib tashlab boshqa ma'lumotni saqlaydi."""
+    clean_text = _without_id_profile_text_links(text)
+    clean_markup = _without_id_profile_markup(reply_markup)
+    if clean_text != text or clean_markup != reply_markup:
         clean_text += "\nℹ️ Profil havolasi mavjud emas — guruhdagi asl xabarni oching."
-    clean_markup = None
-    if reply_markup:
-        rows = []
-        for row in reply_markup.get("inline_keyboard", []):
-            kept = [button for button in row
-                    if not str(button.get("url", "")).startswith("tg://user?id=")]
-            if kept:
-                rows.append(kept)
-        if rows:
-            clean_markup = {**reply_markup, "inline_keyboard": rows}
     return clean_text, clean_markup
 
 
@@ -167,9 +185,50 @@ async def send_to_bot_api(text, reply_markup=None, chat_id=None) -> bool:
                 )
                 return False
             rejected_status = status
-            # Telegram botga noma'lum user ID mention yoki URLni rad etishi
-            # mumkin. Aniq 400 da faqat ID havolani olib, boshqa tugma va
-            # asl xabar havolasini saqlab qayta yuboramiz.
+            if rejected_status == 400 and _ID_PROFILE_LINK_RE.search(text):
+                # Avval profilning inline tugmasinigina olib tashlaymiz:
+                # matndagi ism-ID havolasi saqlanib qolishi mumkin.
+                profile_text_markup = _without_id_profile_markup(reply_markup)
+                if profile_text_markup != reply_markup:
+                    profile_text_payload = {
+                        "chat_id": target, "text": text, "parse_mode": "HTML",
+                        "disable_web_page_preview": True,
+                    }
+                    if profile_text_markup:
+                        profile_text_payload["reply_markup"] = profile_text_markup
+                    profile_text_status, profile_text_body = await _post(
+                        session, url, profile_text_payload
+                    )
+                    if profile_text_status == 200:
+                        logger.info("[NOTIFY] ID profil havolasi matnda saqlandi")
+                        return True
+                    logger.warning(
+                        "[NOTIFY] ID profil matn havolali zaxira xatosi (%s): %s",
+                        profile_text_status, profile_text_body,
+                    )
+
+                    # Aksincha, HTML mention rad etilib ID tugmasi ruxsat
+                    # etilgan bo'lishi mumkin — ismni oddiy matn qilib sinaymiz.
+                    button_only_text = _without_id_profile_text_links(text)
+                    button_only_payload = {
+                        "chat_id": target, "text": button_only_text,
+                        "parse_mode": "HTML", "disable_web_page_preview": True,
+                    }
+                    if reply_markup:
+                        button_only_payload["reply_markup"] = reply_markup
+                    button_only_status, button_only_body = await _post(
+                        session, url, button_only_payload
+                    )
+                    if button_only_status == 200:
+                        logger.info("[NOTIFY] ID profil tugmasi saqlandi")
+                        return True
+                    logger.warning(
+                        "[NOTIFY] ID profil tugmali zaxira xatosi (%s): %s",
+                        button_only_status, button_only_body,
+                    )
+
+            # ID havolali variantlar ham rad etilsa, ID havolani olib,
+            # asl xabar va boshqa tugmalarni saqlab yuboramiz.
             safe_text, safe_markup = _without_id_profile_links(text, reply_markup)
             if rejected_status == 400 and (safe_text != text or safe_markup != reply_markup):
                 safe_payload = {
@@ -197,8 +256,14 @@ async def send_to_bot_api(text, reply_markup=None, chat_id=None) -> bool:
                 return True
             logger.warning("[NOTIFY] HTML zaxira xatosi (%s): %s", status2, body2)
 
-            # Oxirgi zaxira: HTMLsiz oddiy matn.
-            plain = re.sub(r"<[^>]+>", "", text)
+            # Oxirgi zaxira: HTMLsiz oddiy matn; ID profili rad etilgan
+            # bo'lsa, foydalanuvchiga bu haqda aniq izoh ham qoldiramiz.
+            plain_source = (
+                safe_text
+                if rejected_status == 400 and (safe_text != text or safe_markup != reply_markup)
+                else text
+            )
+            plain = re.sub(r"<[^>]+>", "", plain_source)
             status3, body3 = await _post(
                 session, url, {"chat_id": target, "text": plain}
             )

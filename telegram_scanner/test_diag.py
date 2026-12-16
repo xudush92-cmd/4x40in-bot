@@ -12,6 +12,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from telethon.tl.types import User
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 os.environ.setdefault("ADMIN_ID", "777")
@@ -273,7 +275,7 @@ class _ProtectedEvent:
 
     async def get_sender(self):
         self.sender_calls += 1
-        return SimpleNamespace(
+        return User(
             first_name="Visible Sender",
             last_name="Name",
             username="visible_user",

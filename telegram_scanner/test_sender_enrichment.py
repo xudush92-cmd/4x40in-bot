@@ -76,6 +76,18 @@ class SenderEnrichmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('998901234567', sent.args[0])
         client.get_entity.assert_not_awaited()
 
+    async def test_invalid_username_triggers_owner_refresh_for_public_profile(self):
+        client = Client(User(id=500, first_name='Ali', username='publicname'))
+        sent = await self.run_handler(
+            client, event(User(id=500, first_name='Ali', username="Yo'q"))
+        )
+        self.assertIn('https://t.me/publicname', sent.args[0])
+        self.assertTrue(any(
+            button.get('url') == 'https://t.me/publicname'
+            for row in sent.args[1]['inline_keyboard'] for button in row
+        ))
+        client.get_entity.assert_awaited_once_with('owner-peer')
+
     async def test_lookup_timeout_and_wrong_entity_keep_original_alert(self):
         client = Client(None)
         async def slow(_): await asyncio.sleep(1)

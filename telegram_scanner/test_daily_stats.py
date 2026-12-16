@@ -36,11 +36,19 @@ class DailyStatsTests(unittest.IsolatedAsyncioTestCase):
     def test_records_use_tashkent_midnight_and_do_not_backfill_old_totals(self):
         before_midnight = datetime(2026, 10, 19, 18, 59, tzinfo=timezone.utc).timestamp()
         at_midnight = datetime(2026, 10, 19, 19, 0, tzinfo=timezone.utc).timestamp()
-        database.record_user_filtered_message(self.user_id, before_midnight)
-        database.record_user_filtered_message(self.user_id, at_midnight)
-        database.record_user_filtered_message(self.user_id, at_midnight + 30)
+        self.assertEqual(
+            database.record_user_filtered_message(self.user_id, before_midnight), 1
+        )
+        self.assertEqual(
+            database.record_user_filtered_message(self.user_id, at_midnight), 1
+        )
+        self.assertEqual(
+            database.record_user_filtered_message(self.user_id, at_midnight + 30), 2
+        )
         november_midnight = datetime(2026, 10, 31, 19, 0, tzinfo=timezone.utc).timestamp()
-        database.record_user_filtered_message(self.user_id, november_midnight)
+        self.assertEqual(
+            database.record_user_filtered_message(self.user_id, november_midnight), 1
+        )
         # The old all-time counter is intentionally not used to invent dates.
         database.increment_user_counter(self.user_id, "leads_found", 25)
 
@@ -75,6 +83,27 @@ class DailyStatsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Shu oy (01.10–20.10.2026): <b>3</b>", text)
         self.assertIn("Jami hisoblagich: <b>25</b>", text)
         self.assertIn("oldingi kunlik taqsimot mavjud emas", text)
+
+    def test_daily_sequence_is_per_user_and_resets_at_tashkent_midnight(self):
+        before_midnight = datetime(2026, 10, 19, 18, 59, tzinfo=timezone.utc).timestamp()
+        after_midnight = datetime(2026, 10, 19, 19, 0, tzinfo=timezone.utc).timestamp()
+        other_user_id = self.user_id + 1
+
+        self.assertEqual(
+            database.record_user_filtered_message(self.user_id, before_midnight), 1
+        )
+        self.assertEqual(
+            database.record_user_filtered_message(self.user_id, before_midnight + 30), 2
+        )
+        self.assertEqual(
+            database.record_user_filtered_message(other_user_id, before_midnight + 30), 1
+        )
+        self.assertEqual(
+            database.record_user_filtered_message(self.user_id, after_midnight), 1
+        )
+        self.assertEqual(
+            database.record_user_filtered_message(other_user_id, after_midnight), 1
+        )
 
     def test_new_tariff_records_reliable_start_and_elapsed_usage(self):
         before = int(datetime.now(timezone.utc).timestamp())
