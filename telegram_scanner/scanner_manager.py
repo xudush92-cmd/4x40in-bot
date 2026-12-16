@@ -54,7 +54,6 @@ from database import (
     delete_user_group_all,
     increment_counter,
     increment_user_counter,
-    is_subscription_active,
     mark_user_group_error,
     mark_user_group_duplicate,
     mark_warned_today,
@@ -972,6 +971,7 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
                 raw_text,
                 is_sticker=is_sticker,
                 chat_id=chat_id,
+                allow_inactive_subscription=True,
             )
         except Exception:
             group_timing.stop(
@@ -1012,6 +1012,35 @@ def _make_handler(owner_id: int, client: TelegramClient, ready: asyncio.Event | 
                 owner_id, chat_id, message_id, source=delivery_source,
                 reason="blocked_sender",
             )
+            return
+
+        if not getattr(verdict, "tariff_active", True):
+            # Tarif faol bo'lmasa, mijozga oid hech qanday ma'lumotni ochmaymiz.
+            if not _claim_notification(chat_id, message_id):
+                group_timing.stop(
+                    owner_id, chat_id, message_id, source=delivery_source,
+                    reason="duplicate_notification",
+                )
+                return
+            text = (
+                "✅ <b>MIJOZ TOPILDI</b>\n\n"
+                "Tarifingiz bo‘lmagani uchun mijoz xabari va profili "
+                "sizga ko‘rinmaydi."
+            )
+            admin_link = build_protected_sender_link(None, ADMIN_ID)
+            markup = ({"inline_keyboard": [[{
+                "text": "👤 Admin bilan bog‘lanish",
+                "url": admin_link,
+            }]]} if admin_link else None)
+            increment_user_counter(owner_id, "leads_found")
+            _record_daily_match(owner_id)
+            set_user_last_found(owner_id)
+            increment_counter("leads_found")
+            if await _send_notification(text, markup):
+                increment_counter("notifications_sent")
+                logger.info("[SCAN] sent redacted lead owner=%s", owner_id)
+            else:
+                logger.warning("[SCAN] SEND FAILED owner=%s (redacted lead)", owner_id)
             return
 
         if chat is None:
@@ -1445,8 +1474,6 @@ async def sync_now() -> None:
         uid, blocked, session_enc, awaiting = row[0], row[3], row[8], row[10]
         if not session_enc or awaiting or blocked:
             continue
-        if uid != ADMIN_ID and not is_subscription_active(uid):
-            continue
         if uid not in _clients:
             await start_user_client(uid)
 
@@ -1505,12 +1532,9 @@ async def _sync_loop():
             should = set()
             for row in get_all_users_full():
                 uid, blocked, session_enc, awaiting = row[0], row[3], row[8], row[10]
-                # Admin ham o'z akkauntini ulab skanerlashi mumkin: u shu
-                # bilan xatolarni o'z ko'zi bilan ko'radi va tekshiradi.
-                # Tarif esa faqat oddiy foydalanuvchilarga tegishli (pastda).
+                # Tarif tugashi sessiyani o'chirmaydi; Start va boshqa
+                # shartlar xabarni filtrlash bosqichida tekshiriladi.
                 if not session_enc or awaiting or blocked:
-                    continue
-                if uid != ADMIN_ID and not is_subscription_active(uid):
                     continue
                 should.add(uid)
             for uid in should - online:
